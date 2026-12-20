@@ -136,6 +136,19 @@ typedef struct {
     u8 lap_progress_base, unk;
 } RaceEpat;
 
+/* Trailer GRP1 do MK2R (fase 17 frente MapObj; ausente em asset
+ * antigo, loader cai p/ extents conhecidos dos KindData por kind).
+ * Linha crua do MapObj/grpconf.tbl do MainRace.carc (16B, da ROM
+ * do usuario via conversor; nunca embutida no codigo): shapeKind
+ * != 0 sobrescreve shape/extents do KindData do kind no original.
+ * shape: 0 nenhum, 1 esfera, 2 cilindro, 3 cilindro rodado,
+ * 4 caixa rodada, 5 hit test custom. ext em unidades mundo DS
+ * (runtime: fx12 = ext<<12, multiplicado pela escala do OBJI). */
+typedef struct {
+    u16 kind, view_test_kind, view_radius, draw_distance;
+    u16 shape_kind, extent_x, extent_y, extent_z;
+} RaceGrpconfRow;
+
 typedef struct {
     RaceTri *tris; int tri_count;
     RacePoint *epoi; int epoi_count;
@@ -166,6 +179,9 @@ typedef struct {
                               EPA1, NULL sem (recuperacao usa
                               i-1 cego como antes) */
     RaceEpat *epat; int epat_count; /* rotas EPAT cruas (EPA1) */
+    RaceGrpconfRow *grpconf; int grpconf_count; /* GRP1 (fase 17) */
+    int *itembox_obji;     /* fase 17: indice OBJI de cada itembox[]
+                              (paralelo; p/ posicao movel do 201) */
     RaceCheckpoint *cpoi; int cpoi_count;
     RaceObj *obji; int obji_count;
     RacePoint *ktpj; int ktpj_count; /* pos + radius=yaw_deg */
@@ -395,6 +411,87 @@ typedef struct {
 #define RACE_EV_ITEM       0x10
 #define RACE_MAX_IPOI 64
 
+/* ---- Fase 17 frente MapObj: estado dos objetos do curso ----
+ * Movimento por path (GroupFollower da decompilacao: Bezier cubica
+ * por segmento PATH/POIT, ping-pong ou wrap) e IA dos kinds
+ * moveis, colisao kart x MapObj (shape/extents do grpconf ou do
+ * KindData, tabelas de resposta por centena/efeito) e pools dos
+ * projeteis/criaturas gerados (basabasa, teresa, cuspe do pakkun,
+ * NsKiller2, fireball do sol). Posicoes internas em fx12 MUNDO DS
+ * (modelo = mundo>>4), como o original; rot_deg/scale/alpha sao o
+ * visual final p/ o main desenhar (scene SCENE_MAPOBJ_STATE).
+ * Instancia por OBJI (mesma ordem de rd.obji, ate RACE_MAX_OBJI);
+ * kind sem logica = estatico na posicao do OBJI. */
+#define RACE_MAPOBJ_POOL_BASABASA 32
+#define RACE_MAPOBJ_POOL_TERESA 40
+#define RACE_MAPOBJ_POOL_SPIT 8
+#define RACE_MAPOBJ_POOL_NSKILLER 4
+#define RACE_MAPOBJ_POOL_SUNFIRE 16
+typedef struct {
+    int kind;              /* kind OBJI */
+    int obji;              /* indice em rd.obji */
+    int active;            /* tem logica/estado (senao estatico) */
+    int disabled;          /* nao colide (flag DISABLED do DS) */
+    int visible;           /* desenhar (parked/sumido = 0) */
+    int collidable;        /* push-out posicional (mCollidable) */
+    int shape;             /* shape resolvido 0..5 */
+    s32 extent[3];         /* extents fx12 mundo (com escala) */
+    s32 pos[3];            /* centro fx12 mundo */
+    s32 prev_pos[3];
+    s32 step[3];           /* mPosStep fx12 mundo/frame */
+    float rot_deg[3];      /* rotacao visual final (graus) */
+    float scale[3];        /* escala visual final */
+    int alpha;             /* 0..31 (31 = opaco) */
+    int state;             /* estado interno do kind */
+    int timer;             /* timer generico do kind */
+    int hit_mask;          /* karts que ja dispararam o callback */
+    int kart_timer[8];     /* cooldown por kart (bound/flipper/...) */
+    /* follower de path (GroupFollower) */
+    int group;             /* grupo PATH ou -1 */
+    int group_start;       /* 1o POIT do grupo */
+    int entry_count, wraps, seg_count;
+    int seg;               /* segmento atual */
+    int forward;           /* sentido do follower */
+    int from_entry, to_entry; /* indices locais no grupo */
+    s32 progress;          /* fx24: 0..0x1000000 no segmento */
+    s32 prog_step;         /* fx24/frame */
+    s32 speed;             /* velocidade fx12 mundo/frame */
+    s32 seg_pts[4][3];     /* Bezier do segmento, fx12 mundo */
+    s32 prog_len, inv_len; /* curveLength / inverso fx12 */
+    s32 base_speed;        /* WithSpeeds: velocidade base */
+    int speed_percent;     /* WithSpeeds: percentual settings */
+    s32 from_speed, to_speed; /* WithSpeeds: velocidades nas pontas */
+    /* auxiliares por kind (reusados; ver race.c) */
+    s32 aux[8];
+    s32 aux_pos[3];        /* centro/base/posicao alvo fx12 mundo */
+    s32 aux_vel[3];
+    int aux_timer[4];
+    float aux_f[4];        /* alturas/escalas visuais de partes */
+} RaceMapObj;
+/* Projetil/criatura de pool (sem OBJI proprio). */
+typedef struct {
+    int kind;              /* 415 basabasa, 315 teresa, 427 spit,
+                              418 ns_killer2, 430 sun fireball */
+    int active;
+    int disabled;
+    int state, timer;
+    s32 pos[3], step[3];   /* fx12 mundo */
+    s32 vel[3];
+    float rot_deg[3];
+    float scale[3];
+    int alpha;
+    int hit_mask;
+    int owner;             /* indice do MapObj gerador ou -1 */
+    s32 aux[6];
+    int follower_group;    /* spit: grupo PATH seguido */
+    int follower_seg, follower_forward;
+    int follower_from, follower_to;
+    s32 follower_progress, follower_step, follower_speed;
+    s32 seg_pts[4][3];
+    s32 prog_len, inv_len;
+    int group_start, entry_count, wraps, seg_count;
+} RaceMapObjPool;
+
 typedef struct {
     const RaceData *data;
     RaceKart karts[RACE_KARTS];
@@ -427,6 +524,19 @@ typedef struct {
     int player_prev_item;  /* borda do botao de item do jogador */
     u32 frame;             /* frames desde o GO (60 Hz) */
     int countdown;         /* frames ate o GO (180 = 3 s) */
+    /* fase 17 frente MapObj */
+    RaceMapObj mapobj[RACE_MAX_OBJI];
+    int mapobj_count;
+    RaceMapObjPool pool_basabasa[RACE_MAPOBJ_POOL_BASABASA];
+    RaceMapObjPool pool_teresa[RACE_MAPOBJ_POOL_TERESA];
+    RaceMapObjPool pool_spit[RACE_MAPOBJ_POOL_SPIT];
+    RaceMapObjPool pool_nskiller[RACE_MAPOBJ_POOL_NSKILLER];
+    RaceMapObjPool pool_sunfire[RACE_MAPOBJ_POOL_SUNFIRE];
+    u32 mapobj_rng;        /* RNG proprio dos MapObj (original tem
+                              GetMapObjectRandom separado do da IA) */
+    u32 mapobj_frame;      /* frames de update MapObj (inclui a
+                              contagem: objetos se movem na largada) */
+    int mapobj_bob_angle;  /* angulo global do bob da caixa 201 */
     int player_finished;
     u32 player_finish_frame;
 } Race;
@@ -494,5 +604,8 @@ void race_step(Race *race, const RaceInput2 *in);
  * nao pode mascarar pista travada. O jogo nao chama isto (bots
  * usam bot_input direto), entao fisica/comportamento nao mudam. */
 void race_ai_input(Race *race, int kart_idx, RaceInput2 *in);
+/* Fase 17 frente MapObj: kind desenhado a partir de
+ * race.mapobj/pools (main pula a lista anim/estatica dele). */
+int race_mapobj_kind_draws_from_state(int kind);
 
 #endif

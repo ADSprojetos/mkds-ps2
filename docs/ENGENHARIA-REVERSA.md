@@ -1042,3 +1042,144 @@ Camera chase easing 0,07 FOV 60,4. IA waypoint por
 projecao (6/7 bots terminam, nenhum preso). HUD safe
 area por origem real. Sombra kart alpha 13/31.
 Ghost cp1852 preservado. Percentual ~99,4%.
+
+### Fase 16 — todas as pistas 38/38, EPAT, MapObj animados, flyover
+Rhuan: "SO A PISTA DO FIGURE 8 FUNCIONA". Causa: t00 unica
+com fallback p/ raiz; outras dependem de subpastas e o erro
+era mudo (menu redesenhava por cima). assets.c: variantes
+achatado/aninhado/cdrom0;1, assets_last_missing nomeando
+arquivo, erro esperando jogador, aviso no boot. Novo
+tracks_host_test pista a pista (150s, jogador com IA real
+sem teleporte, gate bots fecham volta): corrida+arena
+38/38, extras 14/14. Correcoes: EPAT real exportado
+(EPA1 apos FX14, CourseMapRoute 12B, sorteio uniforme de
+ramo do original, fallback heuristica), rota EPOI/CPOI,
+canhao kind15, anti-trava por deslocamento, IA arena
+(rubber-band sem CPOI colapsava; persegue caixa/oponente),
+up_buf 1150000 (4 pistas sem musica), RACE_MAX_EPOI 512.
+Deck ponte t20: normais KCL terminam em tri_o+16 (3 ultimas
+no registro dummy); conversor descartava 129 tris reais nas
+52 pistas. Audio: flyover SEQ8/9/10/13/14, opcoes SEQ4,
+recordes SEQ6, volta final SEQ62 + pista a 117% pitch
+(DS so tempo; sample sobe altura junto). MapObj animados/
+especiais 29 kinds/128 instancias (NSBCA/TP/TA/MA assados,
+procedural rotary/pendulum/bridge/dram/flipper/water);
+path/IA/colisao de kinds moveis ainda nao. Ghost 0/32
+cp1817 com colisao fiel (1884 antes com tris faltando).
+Percentual honesto ~99,5%.
+
+### Fase 17 (frente fog/BNLL/upload intro) — vies minimax, troca antecipada
+Fog: vies minimax por triangulo no F do GS (mesh_fog_tri_bias,
+mesh.c): extremos com sinal do erro Gouraud nas arestas,
+delta=(emax+emin)/2 somado as densidades emitidas (vertices
+nao compartilhados na lista, sem tri/DMA extra; delta limitado
+p/ nao saturar [0,127]; alpha segue a densidade exata).
+Limiar de subdivisao 1,1 -> 0,6/127 pos-vies. Medido nas 5
+pistas com fog (assets fase 16, views EPOI corrida/intro/8
+yaws, sonda host): residuo 1,1 -> 0,6/127 nas 5, custo ~igual
+-- mansion subdiv media 443->434/max 902->877, DMA media
+127->126 KB; desert 13->10, rainbow 35->39, old_choco 61->64,
+mini_stage2 232->235 subdiv media, DMA media dentro de
++-0,5 KB; varreduras de aresta/view neutras (mansion
+3013->2971, demais +33..123), stop_budget=stop_depth=0.
+Resta: 0,6/127 + speck <=8 px2 (vies tambem se aplica, nao
+medido -- stats excluem) + quantizacao do F u8 (~0,25/127).
+Nao e' o por-pixel do DS; e' o Gouraud do GS centrado.
+Upload intro: troca flyover->pista antecipada do fim da
+intro p/ o frame 120 (main.c), so com flyover ja residente
+(audio_ready); sem isso, comportamento fase 16 intacto. O
+upload pista (~1,2-1,5 MB) + vozes (~0,3-0,5 MB) comeca 1 s
+antes da contagem (2 s ate o bip de 120, 4 s ate o GO,
+contra 1 s/3 s). Seguro por leitura: swap zera flyover_active
+(sem troca dupla no skip/fim), want_music so da play em
+ST_RACE (musica da pista nao entra na intro; corta o flyover
+2 s em vez de 3 s, ja cortado dos ~10,6/4,2 s da SEQ), skip
+antes do frame 120 troca na transicao como antes. Nao
+verificado em hardware: taxa real do RPC audsrv no PS2 do
+Rhuan segue desconhecida -- a antecipacao so aumenta a
+margem, nao prova que 4 s bastam no pior caso.
+BNLL: inventario conferido no font.mk2f fase 16 -- 364
+rotulos/46 arquivos, 9 arquivos aplicados, 37 restantes
+todos nas categorias provadas da auditoria em menu.c
+(colisao/sem dado no save/online/sem tela/posicao escondida).
+Nada novo aplicavel fielmente: ending_thanks_01 caberia
+geometricamente nos creditos ((128,23)->(320,70)) mas o
+momento original nao esta na decompilacao disponivel.
+Verificacao: scene_host_test (checks novos do vies: erro
+14,5->residuo 7,2 no tri moderado, plano delta 0, sem
+saturar) + menu/audio_font/voice host tests OK; main.c e
+mesh.c compilando no gcc EE (so warning pre-existente do
+header gsKit com -Wextra). Build completo/pacote: integracao.
+
+### Fase 17 (frente MapObj moveis/colisao + excecao EPAT)
+
+Movimento por path/IA e colisao kart x MapObj implementados em
+`src/race.c` (estado em `Race.mapobj[]` por OBJI + 5 pools fixos:
+basabasa 32, teresa 40, cuspe 8, NsKiller2 4, fireball do sol
+16; sem malloc/frame, RNG proprio). GroupFollower da
+decompilacao: Bezier cubica por segmento PATH/POIT (bend pelas
+direcoes vizinhas, curveLength/inverso), ping-pong ou wrap,
+WithSpeeds (velocidade por entry). Kinds com logica: veiculos
+405/410/412 (+hop star/killer), kuribo 401 (ciclo 40, smash),
+rock 402/433 (WithSpeeds, bounce, escala crescente), dossun 403
+(estados wait/follow/hover/drop/accel/slide), koopa_block 202
+(plataforma), wanwan 421 path e 406 chain (roam/lunge/pullback),
+bound/cream/berry 424/436/437, burner 420 (ciclo on/off), crab
+428, sanbo 434 (scatter/regrow), iron ball 432/435 (volta alvo,
+values 0/1/2/3/10/11/>=100), move_tree 419, airship 344,
+bakubaku 316, ns_killer 417->418, sun 429->430, fireball2 431,
+choropu 409, pukupuku 411, sman 413, ob_pakkun 422/earthen_pipe
+303 (pushed), cover/poo 423, bubble 408, basabasa 416/kanoke
+414->415, teresa 317->315, pakkun 426->427, kamome 313 (hipotese
+documentada: curva speed settings[0]% de 0x3000, sem colisao),
+woodbox 103 (quebra; item nao solta -- sem API de spawn),
+rotary/bridge/pendulum/second_hand/flipper 203-209/425 (angulos
+procedurais + colisao), item box 201 movel (bob global, pickup e
+desenho pela posicao do estado) e 101 com +0xc000. Desenho do
+estado no main (`SCENE_MAPOBJ_STATE`, partes: pneus, topo do
+sman, cover/poo/hole, pakkun body/mouth/head, wanwan+corrente+
+poste, pecas do sanbo, elementos do fireball2, pools; billboard
+Y e alpha por instancia). Shine/balloon 105/107 so desenho do
+estado (logica Battle segue em modes.c).
+
+Dado que faltava no asset: `MapObj/grpconf.tbl` (shape/extents).
+Conversor ganhou trailer GRP1 (133 linhas x 16B cruas do
+MainRace.carc, apos EPA1; falha vira trailer vazio) e o loader
+aceita GRP1 apos EPA1 ou direto apos FX14, ignorando invalido.
+Asset antigo (fase 16) cai p/ tabela KindData por kind em
+race.c: movimento e colisao funcionam sem regenerar; com GRP1
+shapeKind!=0 sobrescreve shape/extents como no original.
+
+Colisao: esfera/cilindro/caixa rodada (yaw)/custom por kind
+(veiculo caixa, bound cilindro, cover, fireball2 aneis,
+flipper caixa, pendulum esfera, second_hand caixa, plataformas
+koopa/rotary/bridge por topo+arrasto), push-out hi+lo com Y>=0,
+respostas por kind/efeito (normal/star/boo intangivel/killer),
+first-response so na entrada do contato (latch por kart),
+callbacks smash/reset/slide/flung/scatter/pushed/bounce/quebra,
+spin/flip via spin_timer, hit_factor, push por posStep via
+hit_vel, score_mapobj so jogador nos handlers que giram.
+Objetos se movem na contagem; colisao so apos o GO.
+
+Excecao EPAT provada e tratada: Killer forca a 1a opcao de ramo
+sem consumir ai_rng (`epoi_advance` com bullet_timer>0); award
+`scene_award_next_link` (next = rank) conferido link a link
+contra o EPA1 exportado do c00 (5 rotas, 120 EPOI, 3 ranks).
+
+Verificacao: novo `tests/mapobj_host_test.c` (movimento real em
+14 casos pista/kind, deslocamentos 8,6-375 unid. modelo em 60 s;
+colisao kuribo spin+score; award x EPA1; Killer forcando 1a
+opcao em t01; GRP1 com assets regenerados em scratch da ROM
+local: 133 linhas, 24/25 objetos da t07 com shape) OK;
+tracks_host_test 150 s nos assets fase 16: corrida+arena 38/38,
+extras 14/14 (sem regressao; t07 exigiu corrigir prog_step do
+follower p/ mul12 e latch de contato); race/scene/items/modes
+host tests OK; build EE completo (make) OK, sem pacote/zip.
+
+Limites honestos: sem sombras de MapObj; sem item x MapObj;
+plataformas por topo+arrasto (nao a CollisionData completa);
+flipper/pendulum/second_hand aproximados; teresa/kamome so
+visuais; woodbox nao solta item; cogumelo do kuribo omitido;
+TA/WiFi nao modelado (flag global desligada); respostas por
+kind transcritas dos valores provados, nao da tabela completa
+por centena; nao verificado no PS2 real/PCSX2 do Rhuan.

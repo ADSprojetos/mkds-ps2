@@ -2187,6 +2187,17 @@ def parse_nkm(b):
 # soma de mEntryCount == n_epoi, mFirstEntry sequencial cobrindo
 # cada EPOI exatamente 1x, links < count; mLapProgressBase/unk = 0
 # em todos (o campo so tem uso no CPAT).
+# Trailer GRP1 (fase 17 frente MapObj, apos o EPA1; runtime antigo
+# ignora os bytes extras e o loader novo cai p/ extents conhecidos
+# dos KindData sem ele): MapObj/grpconf.tbl do MainRace.carc cru,
+# byte a byte (133 linhas de 16B na ROM europeia: u16 kind,
+# viewTestKind, viewRadius, drawDistance, shapeKind, extentX,
+# extentY, extentZ; extents em unidades mundo DS). E' a tabela que
+# define shape/extents de colisao dos MapObj (shapeKind != 0
+# sobrescreve o KindData do kind). Header 16B: magic, u16 ver=1,
+# u16 hdr=16, u32 count (linhas), u32 ofs (=16). Sem grpconf
+# legivel count=0 e o trailer e' so o header. O dado vem da ROM do
+# usuario pelo conversor, nunca embutido no codigo do runtime.
 def _fx(v): return int(round(v * 4096))
 
 def _prog(pct, label):
@@ -2195,7 +2206,7 @@ def _prog(pct, label):
     print(f'[{max(0, min(100, int(pct))):3d}%] {label}', flush=True)
 KIND_TO_GROUP = [0,5,2,3,0,4,6,8,0,0,0,0,8,0,0,9,0,10,8,11,0,0]
 def build_race(kcl, nkm, kartparam=b'', charparam=b'', fase6=None,
-               spawn_nkm=None):
+               spawn_nkm=None, grpconf=b''):
     import math as _math
     pos_o, nrm_o, tri_o, oct_o = struct.unpack_from('<IIII', kcl, 0)
     P = [[s32(kcl, pos_o + i*12 + j) / 4096.0 for j in (0, 4, 8)]
@@ -2391,7 +2402,15 @@ def build_race(kcl, nkm, kartparam=b'', charparam=b'', fase6=None,
         epa1 += _raw(b, 12)
     epat_soma = sum(u16(b, 2) if len(b) >= 4 else 0
                     for b in epat_recs)
-    total = ofs_f6 + f6_size + 40 + len(gho) + len(fx14) + len(epa1)
+    # trailer GRP1 (fase 17 frente MapObj): grpconf.tbl cru.
+    # So linhas completas de 16B; resto truncado e' descartado.
+    grp_rows = len(grpconf) // 16 if grpconf else 0
+    grp1 = bytearray(16)
+    grp1[0:4] = b'GRP1'
+    struct.pack_into('<HHII', grp1, 4, 1, 16, grp_rows, 16)
+    grp1 += bytes(grpconf[:grp_rows * 16])
+    total = (ofs_f6 + f6_size + 40 + len(gho) + len(fx14) +
+             len(epa1) + len(grp1))
     out = bytearray(total)
     out[0:4] = b'MK2R'
     struct.pack_into('<HH', out, 4, 3, hdr)
@@ -2457,6 +2476,7 @@ def build_race(kcl, nkm, kartparam=b'', charparam=b'', fase6=None,
     out[fo + 40 + len(gho):fo + 40 + len(gho) + len(fx14)] = fx14
     _eo = fo + 40 + len(gho) + len(fx14)
     out[_eo:_eo + len(epa1)] = epa1
+    out[_eo + len(epa1):_eo + len(epa1) + len(grp1)] = grp1
     # validacao: chao sob o spawn tem que bater com o Y do KTPS (vetorizado)
     ground = None
     solid = [t for t in tris if t[5] != 2]
@@ -2499,7 +2519,8 @@ def build_race(kcl, nkm, kartparam=b'', charparam=b'', fase6=None,
                           cpoi_r=len(cpoi)),
                 epa1=dict(bytes=len(epa1), epat=len(epat_recs),
                           epat_entry_sum=epat_soma,
-                          epat_ok=epat_soma == len(epoi)))
+                          epat_ok=epat_soma == len(epoi)),
+                grp1=dict(bytes=len(grp1), grpconf_rows=grp_rows))
     return bytes(out), meta
 
 
@@ -3155,6 +3176,21 @@ def mapobj_anims(files, specs, warnings):
     return node_anims, mat_anims, extra_tex, vertex_node_ids
 
 
+_grpconf_cache = {}
+def _grpconf_tbl(fs):
+    """MapObj/grpconf.tbl do MainRace.carc (fase 17: shape/extents
+    de colisao dos MapObj). Cache por id(fs) p/ nao reabrir o carc
+    em cada pista; falha vira b'' (trailer GRP1 vazio, runtime cai
+    p/ extents dos KindData) em vez de derrubar a conversao."""
+    key = id(fs)
+    if key not in _grpconf_cache:
+        try:
+            files, _ = open_carc(fs['data/MainRace.carc'])
+            _grpconf_cache[key] = files.get('MapObj/grpconf.tbl', b'')
+        except Exception:
+            _grpconf_cache[key] = b''
+    return _grpconf_cache[key]
+
 def convert_course(fs, internal, kartparam, charparam):
     """Uma pista completa: bundle MK2M + race MK2R validados.
     MapObj que falhar vira warning (nao derruba a pista); modelo principal
@@ -3223,7 +3259,8 @@ def convert_course(fs, internal, kartparam, charparam):
     race_bin, race_meta = build_race(
         files['course_collision.kcl'], files['course_map.nkm'],
         kartparam, charparam, fase6_course_data(fs, internal),
-        spawn_nkm=files[tool_nkms[0]] if tool_nkms else None)
+        spawn_nkm=files[tool_nkms[0]] if tool_nkms else None,
+        grpconf=_grpconf_tbl(fs))
     return dict(internal=internal, files=files, tex_files=tex_files,
                 narc=narc_size, tex_narc=tex_narc, models=models, specs=specs,
                 bundle=bundle, info=info, read=read, checks=checks,
@@ -3942,7 +3979,7 @@ def main():
         f"fase6_ghosts={fase6_rows['ghosts']}",
         f"fase6_credits_lines={fase6_rows['credits_lines']}",
         f"fase6_trophies={fase6_rows['trophies']}",
-        'formato_race=MK2R v3 (secao F6 + trailers FOG1/GHO1/FX14: params crus, respawn slot, KTPC, settings OBJI, PATH/POIT, KCL/KTPS/KTPJ/CPOI crus fx12 mundo)',
+        'formato_race=MK2R v3 (secao F6 + trailers FOG1/GHO1/FX14/EPA1/GRP1: params crus, respawn slot, KTPC, settings OBJI, PATH/POIT, KCL/KTPS/KTPJ/CPOI crus fx12 mundo, EPAT, grpconf)',
     ]
     for i, r in enumerate(track_rows):
         p = f'track.{i:03d}.'

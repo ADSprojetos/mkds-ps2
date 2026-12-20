@@ -1011,12 +1011,12 @@ static const struct { int kind; const char *model; } static_mapobj[] = {
     (int)(sizeof(static_mapobj) / sizeof(static_mapobj[0]))
 static float mapobj_pos[RACE_MAX_OBJI * 3];
 static float mapobj_scale[RACE_MAX_OBJI * 3];
-static int mapobj_start[64], mapobj_count[64];
+static int mapobj_start[128], mapobj_count[128];
 /* Fase 16 frente B: instancias dos MapObj animados/especiais
  * (tabela scene_mapobj_anim_kinds), montadas uma vez por corrida
  * em build_map_and_trees e desenhadas junto dos estaticos. */
 static SceneMapObjInstance anim_inst[RACE_MAX_OBJI];
-static int anim_start[64], anim_count[64];
+static int anim_start[128], anim_count[128];
 /* Fase 15F: camera chase com estado (olho suavizado). Antes o
  * olho era funcao instantanea do yaw do kart: qualquer correcao
  * de direcao/drift girava a camera junto no mesmo frame
@@ -1100,6 +1100,247 @@ static void draw_kart_shadow(const MeshCamera *cam, const RaceKart *k)
                                sx[i + 1], sy[i + 1], iz[i + 1], col);
 }
 
+
+/* Fase 17 frente MapObj: desenho a partir do estado
+ * (race.mapobj + pools). Monta instancias SCENE_MAPOBJ_STATE por
+ * frame, com partes (pneus, topo do sman, cover/poo/hole, pakkun
+ * body/mouth/head, wanwan+corrente/poste, pecas do sanbo,
+ * elementos do fireball2) e pools (basabasa/teresa/cuspe/
+ * NsKiller2/fireball do sol). Sem sombras de MapObj (limite
+ * documentado). Posicao do estado e fx12 mundo; modelo = /65536. */
+static SceneMapObjInstance state_inst[768];
+static int state_kind_of[768];
+
+static void state_push(int kind, float x, float y, float z,
+                       float rx, float ry, float rz,
+                       float sx, float sy, float sz,
+                       int part, int alpha, int billboard, int *n)
+{
+    if (*n >= 768) return;
+    SceneMapObjInstance *in = &state_inst[*n];
+    memset(in, 0, sizeof *in);
+    in->pos[0] = x; in->pos[1] = y; in->pos[2] = z;
+    in->rot_deg[0] = rx; in->rot_deg[1] = ry; in->rot_deg[2] = rz;
+    in->scale[0] = sx; in->scale[1] = sy; in->scale[2] = sz;
+    in->part = part;
+    in->alpha = alpha;
+    in->billboard = billboard;
+    in->group_index = -1;
+    state_kind_of[*n] = kind;
+    (*n)++;
+}
+static void state_push_mo(const RaceMapObj *mo, int part, int *n)
+{
+    state_push(mo->kind, mo->pos[0] / 65536.0f,
+               mo->pos[1] / 65536.0f, mo->pos[2] / 65536.0f,
+               mo->rot_deg[0], mo->rot_deg[1], mo->rot_deg[2],
+               mo->scale[0], mo->scale[1], mo->scale[2],
+               part, mo->alpha, 0, n);
+}
+static int build_state_instances(void)
+{
+    int n = 0;
+    for (int i = 0; i < race.mapobj_count; i++) {
+        const RaceMapObj *mo = &race.mapobj[i];
+        if (!mo->active || !mo->visible) continue;
+        if (!race_mapobj_kind_draws_from_state(mo->kind) &&
+            mo->kind != 408 && mo->kind != 420 && mo->kind != 424 &&
+            mo->kind != 425 && mo->kind != 429 && mo->kind != 436 &&
+            mo->kind != 437 && mo->kind != 203 && mo->kind != 204 &&
+            mo->kind != 205 && mo->kind != 206 && mo->kind != 207 &&
+            mo->kind != 208 && mo->kind != 209 && mo->kind != 303 &&
+            mo->kind != 103)
+            continue;
+        float x = mo->pos[0] / 65536.0f;
+        float y = mo->pos[1] / 65536.0f;
+        float z = mo->pos[2] / 65536.0f;
+        switch (mo->kind) {
+        case 405: case 410: case 412: {
+            state_push_mo(mo, 0, &n);
+            /* 4 pneus (offsets VehicleKindInfo, fx12 mundo) */
+            float tx, ty, tz;
+            if (mo->kind == 405) { tx = 0xd999; ty = 0x4b33; tz = 0x14000; }
+            else if (mo->kind == 410) { tx = 0xc4cc; ty = 0x4333; tz = 0xb000; }
+            else { tx = 0x16333; ty = 0x7800; tz = 0x1f000; }
+            tx = tx / 65536.0f * mo->scale[0];
+            ty = ty / 65536.0f * mo->scale[1];
+            tz = tz / 65536.0f * mo->scale[2];
+            float yaw = mo->rot_deg[1] * 0.01745329252f;
+            float sy = sinf(yaw), cy = cosf(yaw);
+            for (int w = 0; w < 4; w++) {
+                float lx = (w & 1) ? tx : -tx;
+                float lz = (w & 2) ? tz : -tz;
+                state_push(mo->kind,
+                           x + lx * cy - lz * sy, y + ty,
+                           z - lx * sy - lz * cy,
+                           0.0f, mo->rot_deg[1], 0.0f,
+                           mo->scale[0], mo->scale[1], mo->scale[2],
+                           1, mo->alpha, 0, &n);
+            }
+            break;
+        }
+        case 406: {
+            state_push_mo(mo, 0, &n);
+            /* poste + corrente ate o centro */
+            float cx = mo->aux_pos[0] / 65536.0f;
+            float cy2 = mo->aux_pos[1] / 65536.0f;
+            float cz = mo->aux_pos[2] / 65536.0f;
+            state_push(mo->kind, cx, cy2, cz, 0.0f,
+                       mo->rot_deg[1], 0.0f, mo->scale[0],
+                       mo->scale[1], mo->scale[2], 2, 31, 0, &n);
+            for (int s = 1; s < 6; s++) {
+                float t = s / 6.0f;
+                state_push(mo->kind, cx + (x - cx) * t,
+                           cy2 + (y - cy2) * t + 0.5f,
+                           cz + (z - cz) * t, 0.0f,
+                           mo->rot_deg[1], 0.0f, mo->scale[0],
+                           mo->scale[1], mo->scale[2], 1, 31, 1, &n);
+            }
+            break;
+        }
+        case 413: /* sman bottom + top */
+            state_push(mo->kind, x, y, z, 0.0f, mo->rot_deg[1],
+                       0.0f, mo->scale[0], mo->scale[1],
+                       mo->scale[2], 0, mo->alpha, 1, &n);
+            state_push(mo->kind, x, y + mo->aux_f[1], z, 0.0f,
+                       mo->rot_deg[1], mo->rot_deg[2],
+                       mo->scale[0], mo->scale[1], mo->scale[2],
+                       1, mo->alpha, 1, &n);
+            break;
+        case 423: { /* cover + poo + hole */
+            float cover_h = mo->aux[0] / 65536.0f;
+            state_push(mo->kind, x, y, z, 0.0f, mo->rot_deg[1],
+                       0.0f, mo->scale[0], mo->scale[1],
+                       mo->scale[2], 2, mo->alpha, 0, &n);
+            state_push(mo->kind, x, y + cover_h, z, 0.0f,
+                       mo->rot_deg[1], 0.0f, mo->scale[0],
+                       mo->scale[1], mo->scale[2], 0, mo->alpha,
+                       0, &n);
+            float poo_h = cover_h - 0xf000 / 65536.0f;
+            if (poo_h > 0.0f)
+                state_push(mo->kind, x, y + poo_h, z, 0.0f,
+                           mo->rot_deg[1], 0.0f, mo->scale[0],
+                           mo->scale[1], mo->scale[2], 1,
+                           mo->alpha, 1, &n);
+            break;
+        }
+        case 426: /* pakkun body/mouth/head */
+            state_push(mo->kind, x, y, z, mo->rot_deg[0],
+                       mo->aux_f[1], 0.0f, mo->scale[0],
+                       mo->scale[1], mo->scale[2], 0, mo->alpha,
+                       0, &n);
+            state_push(mo->kind, x, y + 1.2f * mo->scale[1], z,
+                       mo->rot_deg[0], mo->aux_f[1], 0.0f,
+                       mo->scale[0] * mo->aux_f[0],
+                       mo->scale[1] * mo->aux_f[0],
+                       mo->scale[2] * mo->aux_f[0], 1, mo->alpha,
+                       0, &n);
+            state_push(mo->kind, x, y + 2.0f * mo->scale[1], z,
+                       mo->rot_deg[0], mo->aux_f[1], 0.0f,
+                       mo->scale[0] * mo->aux_f[0],
+                       mo->scale[1] * mo->aux_f[0],
+                       mo->scale[2] * mo->aux_f[0], 2, mo->alpha,
+                       0, &n);
+            break;
+        case 428: /* crab + maos */
+            state_push_mo(mo, 0, &n);
+            state_push(mo->kind, x, y + 0.3f, z, 0.0f,
+                       mo->rot_deg[1], 0.0f, mo->scale[0],
+                       mo->scale[1], mo->scale[2], 1, mo->alpha,
+                       1, &n);
+            break;
+        case 431: { /* fireball2: elementos dos aneis */
+            float yaw = mo->rot_deg[1] * 0.01745329252f;
+            float sy = sinf(yaw), cy = cosf(yaw);
+            int rows = mo->aux[0] > 0 ? mo->aux[0] : 1;
+            int elems = mo->aux[3] > 0 ? mo->aux[3] : 1;
+            float radius = mo->aux[1] / 16.0f;
+            for (int row = 0; row < rows; row++) {
+                for (int e = 0; e < elems; e++) {
+                    float r = radius * (e + 1) / elems;
+                    float ang = (mo->aux[4] +
+                                 row * 65536 / rows + mo->aux[5]) *
+                                (6.2831853f / 65536.0f);
+                    float lx = sinf(ang) * r;
+                    float ly = cosf(ang) * r;
+                    state_push(mo->kind, x + lx * cy, y + ly,
+                               z - lx * sy, 0.0f, mo->rot_deg[1],
+                               0.0f, mo->scale[0], mo->scale[1],
+                               mo->scale[2], 0, mo->alpha, 1, &n);
+                }
+            }
+            break;
+        }
+        case 434: { /* sanbo: 3 corpos + cabeca */
+            int pieces = mo->aux[1];
+            if (pieces < 0) pieces = 0;
+            if (pieces > 4) pieces = 4;
+            float wob = sinf(mo->aux[3] * (6.2831853f / 65536.0f));
+            for (int p = 0; p < pieces; p++) {
+                float sc = mo->scale[0];
+                if (mo->state == 3 && p == pieces - 1)
+                    sc *= mo->aux_f[0] > 0.05f ? mo->aux_f[0] : 0.05f;
+                state_push(mo->kind,
+                           x + wob * 0.1f * p,
+                           y + 0.625f + p * 1.25f, z, 0.0f,
+                           mo->rot_deg[1], wob * 5.0f, sc, sc, sc,
+                           p == 3 ? 1 : 0, mo->alpha, 1, &n);
+            }
+            break;
+        }
+        case 105: case 107:
+            /* Battle: modes.c decide dono/visibilidade; aqui so o
+             * desenho estatico do estado quando visivel. */
+            state_push_mo(mo, 0, &n);
+            break;
+        default:
+            state_push_mo(mo, 0, &n);
+            break;
+        }
+    }
+    /* pools */
+    const struct { const RaceMapObjPool *pool; int count; } pools[5] = {
+        {race.pool_basabasa, RACE_MAPOBJ_POOL_BASABASA},
+        {race.pool_teresa, RACE_MAPOBJ_POOL_TERESA},
+        {race.pool_spit, RACE_MAPOBJ_POOL_SPIT},
+        {race.pool_nskiller, RACE_MAPOBJ_POOL_NSKILLER},
+        {race.pool_sunfire, RACE_MAPOBJ_POOL_SUNFIRE},
+    };
+    for (int p = 0; p < 5; p++) {
+        for (int i = 0; i < pools[p].count; i++) {
+            const RaceMapObjPool *po = &pools[p].pool[i];
+            if (!po->active || po->alpha <= 0) continue;
+            state_push(po->kind, po->pos[0] / 65536.0f,
+                       po->pos[1] / 65536.0f,
+                       po->pos[2] / 65536.0f,
+                       po->rot_deg[0], po->rot_deg[1],
+                       po->rot_deg[2], po->scale[0], po->scale[1],
+                       po->scale[2], 0, po->alpha, 0, &n);
+        }
+    }
+    return n;
+}
+static void draw_state_mapobjs(const MeshCamera *cam,
+                               MeshStats *stats)
+{
+    int n = build_state_instances();
+    /* agrupa por kind (lista curta; selecao simples) */
+    for (int i = 0; i < n; i++) {
+        int kind = state_kind_of[i];
+        int seen = 0;
+        for (int j = 0; j < i; j++)
+            if (state_kind_of[j] == kind) { seen = 1; break; }
+        if (seen) continue;
+        /* junta instancias do kind no inicio de um buffer local */
+        static SceneMapObjInstance buf[256];
+        int m = 0;
+        for (int j = i; j < n && m < 256; j++)
+            if (state_kind_of[j] == kind) buf[m++] = state_inst[j];
+        scene_draw_mapobj_kind(&track_scene, g_gs, cam, stats, kind,
+                               buf, m, (int)race.mapobj_frame);
+    }
+}
+
 static void build_map_and_trees(void)
 {
     float minx = FXF(rd.bounds_min[0]), maxx = FXF(rd.bounds_max[0]);
@@ -1118,7 +1359,7 @@ static void build_map_and_trees(void)
      * por isso as placas verdes atravessavam a pista e as
      * arvores de verdade (314 etc.) nunca apareciam. */
     int out = 0;
-    for (int ki = 0; ki < STATIC_MAPOBJ_KINDS && ki < 64; ki++) {
+    for (int ki = 0; ki < STATIC_MAPOBJ_KINDS && ki < 128; ki++) {
         mapobj_start[ki] = out;
         mapobj_count[ki] = 0;
         for (int i = 0; i < rd.obji_count && out < RACE_MAX_OBJI; i++) {
@@ -1142,20 +1383,20 @@ static void build_map_and_trees(void)
         }
     }
     /* Fase 16 frente B: listas dos kinds animados/especiais.
-     * bound 424/burner 420 com group_index>=0 seguem path no DS:
-     * filtrados aqui (parados no ponto inicial seria visual
-     * errado) ate existir movimento por path. */
+     * Fase 17: kinds com estado (race.mapobj) saem daqui e sao
+     * desenhados por draw_state_mapobjs (bound/burner em grupo
+     * inclusive, agora que o path existe). */
     out = 0;
-    for (int ki = 0; ki < scene_mapobj_anim_kind_count && ki < 64;
+    for (int ki = 0; ki < scene_mapobj_anim_kind_count && ki < 128;
          ki++) {
         int kind = scene_mapobj_anim_kinds[ki].kind;
         anim_start[ki] = out;
         anim_count[ki] = 0;
+        if (race_mapobj_kind_draws_from_state(kind)) continue;
         for (int i = 0; i < rd.obji_count && out < RACE_MAX_OBJI;
              i++) {
             if (rd.obji[i].id != kind) continue;
             int grp = rd.obji_x ? rd.obji_x[i].group_index : -1;
-            if ((kind == 424 || kind == 420) && grp >= 0) continue;
             SceneMapObjInstance *in = &anim_inst[out];
             for (int j = 0; j < 3; j++)
                 in->pos[j] = FXF(rd.obji[i].pos[j]);
@@ -2099,6 +2340,26 @@ int main(int argc, char *argv[])
             if (flyover_active && audio_ready() &&
                 !audio_music_playing() && !audio_music_bad())
                 audio_music_start();
+            /* Fase 17: antecipa a troca flyover->pista p/ o frame
+             * 120 da intro (era so no fim/skip). O upload pista
+             * (~1,2-1,5 MB) + vozes (~0,3-0,5 MB) p/ a SPU2 via
+             * RPC com o IOP comeca 60 frames (1 s) antes da
+             * contagem: musica/bips tem 2 s ate o bip de 120 e
+             * 4 s ate o GO, contra 1 s/3 s -- no hardware lento
+             * o upload nao atrasa mais a largada. Seguro porque:
+             * (a) swap zera flyover_active (sem troca dupla; o
+             * skip/fim abaixo so troca se ainda ativo); (b)
+             * want_music so da play com app==ST_RACE (gate no
+             * topo do loop), entao a musica da pista nao entra
+             * durante a intro -- quem corta e' o flyover, que ja
+             * era cortado aos 180 frames dos ~10,6/4,2 s da SEQ;
+             * (c) so antecipa com o flyover ja residente
+             * (audio_ready): se ele ainda esta subindo, nada muda
+             * e a troca fica p/ o fim da intro como na fase 16,
+             * sem disputar o upload em andamento. */
+            if (flyover_active && intro_frame >= 120 &&
+                audio_ready())
+                swap_flyover_to_track_audio();
             if (intro_frame >= 180 ||
                 (pad.pressed & (PAD_CROSS | PAD_START))) {
                 app = ST_RACE;
@@ -2750,7 +3011,7 @@ int main(int argc, char *argv[])
         }
         scene_draw(&track_scene, g_gs, &ident, &cam, &stats);
         env.fog_force = MESH_FOG_MATERIAL; mesh_set_env(&env);
-        for (int ki = 0; ki < STATIC_MAPOBJ_KINDS && ki < 64; ki++)
+        for (int ki = 0; ki < STATIC_MAPOBJ_KINDS && ki < 128; ki++)
             if (mapobj_count[ki] > 0)
                 scene_draw_mapobj_exact(
                     &track_scene, g_gs, &cam, &stats,
@@ -2760,13 +3021,15 @@ int main(int argc, char *argv[])
                     mapobj_count[ki]);
         /* Fase 16 frente B: MapObj animados/especiais. */
         for (int ki = 0; ki < scene_mapobj_anim_kind_count &&
-                         ki < 64; ki++)
+                         ki < 128; ki++)
             if (anim_count[ki] > 0)
                 scene_draw_mapobj_kind(
                     &track_scene, g_gs, &cam, &stats,
                     scene_mapobj_anim_kinds[ki].kind,
                     &anim_inst[anim_start[ki]], anim_count[ki],
                     (int)race.frame);
+        /* Fase 17: MapObj moveis do estado + pools. */
+        draw_state_mapobjs(&cam, &stats);
         env.fog_force = mesh_fog_force_current_kart();
         mesh_set_env(&env);
         for (int i = 0; i < race.active_karts; i++) {
@@ -3021,6 +3284,16 @@ int main(int argc, char *argv[])
                 float wp[3] = { FXF(rd.itembox[i].pos[0]),
                                 FXF(rd.itembox[i].pos[1]) + 0.75f * sc,
                                 FXF(rd.itembox[i].pos[2]) };
+                /* fase 17: posicao viva (201 anda por path; o
+                 * estado ja inclui o +0xc000/+0x10000 do DS) */
+                if (rd.itembox_obji) {
+                    int oi = rd.itembox_obji[i];
+                    if (oi >= 0 && oi < race.mapobj_count) {
+                        wp[0] = race.mapobj[oi].pos[0] / 65536.0f;
+                        wp[1] = race.mapobj[oi].pos[1] / 65536.0f;
+                        wp[2] = race.mapobj[oi].pos[2] / 65536.0f;
+                    }
+                }
                 float dx = wp[0] - cam.pos[0], dy = wp[1] - cam.pos[1];
                 float dz = wp[2] - cam.pos[2];
                 float cz = dx * cam.fwd[0] + dy * cam.fwd[1] +

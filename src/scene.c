@@ -873,35 +873,76 @@ void scene_draw_mapobj(Scene *sc, GSGLOBAL *gs, const MeshCamera *cam,
  * modo de desenho e settings. Ver scene.h p/ o que ficou de fora
  * (path/IA) e o ponto de integracao no main. */
 const SceneMapObjKind scene_mapobj_anim_kinds[] = {
-    {1,   "beach_waterA",   "beach_waterC",   SCENE_MAPOBJ_WATER,     900.0f},
-    {3,   "town_waterA",    "town_waterC",    SCENE_MAPOBJ_WATER,     900.0f},
-    {6,   NULL,             "yoshi_waterC",   SCENE_MAPOBJ_WATER,     900.0f},
-    {9,   "hyudoro_waterA", "hyudoro_waterC", SCENE_MAPOBJ_WATER,     900.0f},
-    {12,  "mini_stage3_wat","mini_stage3_wat",SCENE_MAPOBJ_WATER,     900.0f},
-    {13,  "puddle",         NULL, SCENE_MAPOBJ_FIXED,     320.0f},
-    {103, "woodbox1",       NULL, SCENE_MAPOBJ_FIXED,     320.0f},
-    {203, "gear_black",     "gear_white", SCENE_MAPOBJ_ROTARY,    420.0f},
-    {204, "bridge",         NULL, SCENE_MAPOBJ_BRIDGE,    420.0f},
-    {205, "second_hand",    NULL, SCENE_MAPOBJ_ROTARY,    420.0f},
-    {206, "test_cylinder",  NULL, SCENE_MAPOBJ_ROTARY,    420.0f},
-    {207, "pendulum",       NULL, SCENE_MAPOBJ_PENDULUM,  420.0f},
-    {208, "rotary_room",    NULL, SCENE_MAPOBJ_ROTARY,    420.0f},
-    {209, "rotary_bridge",  NULL, SCENE_MAPOBJ_ROTARY,    520.0f},
-    {210, "dram",           NULL, SCENE_MAPOBJ_DRAM,      420.0f},
-    {303, "earthen_pipe1",  NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f},
-    {308, "cow",            NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f},
-    {320, "chandelier",     NULL, SCENE_MAPOBJ_FIXED,     420.0f},
-    {337, "picture1",       NULL, SCENE_MAPOBJ_FIXED,     320.0f},
-    {338, "picture2",       NULL, SCENE_MAPOBJ_FIXED,     320.0f},
-    {340, "RainStar",       NULL, SCENE_MAPOBJ_RAINSTAR,  520.0f},
-    {343, "TownMonte",      NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f},
-    {408, "mkd_ef_bubble",  NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f},
-    {420, "mkd_ef_burner",  NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f},
-    {424, "bound",          NULL, SCENE_MAPOBJ_FIXED,     320.0f},
-    {425, "flipper",        NULL, SCENE_MAPOBJ_FLIPPER,   320.0f},
-    {429, "sun",            NULL, SCENE_MAPOBJ_BILLBOARD, 900.0f},
-    {436, "cream",          NULL, SCENE_MAPOBJ_FIXED,     320.0f},
-    {437, "berry",          NULL, SCENE_MAPOBJ_FIXED,     320.0f},
+    {1,   "beach_waterA",   "beach_waterC",   SCENE_MAPOBJ_WATER,     900.0f, NULL, 0},
+    {3,   "town_waterA",    "town_waterC",    SCENE_MAPOBJ_WATER,     900.0f, NULL, 0},
+    {6,   NULL,             "yoshi_waterC",   SCENE_MAPOBJ_WATER,     900.0f, NULL, 0},
+    {9,   "hyudoro_waterA", "hyudoro_waterC", SCENE_MAPOBJ_WATER,     900.0f, NULL, 0},
+    {12,  "mini_stage3_wat","mini_stage3_wat",SCENE_MAPOBJ_WATER,     900.0f, NULL, 0},
+    {13,  "puddle",         NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    {103, "woodbox1",       NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    {203, "gear_black",     "gear_white", SCENE_MAPOBJ_ROTARY,    420.0f, NULL, 0},
+    {204, "bridge",         NULL, SCENE_MAPOBJ_BRIDGE,    420.0f, NULL, 0},
+    {205, "second_hand",    NULL, SCENE_MAPOBJ_ROTARY,    420.0f, NULL, 0},
+    {206, "test_cylinder",  NULL, SCENE_MAPOBJ_ROTARY,    420.0f, NULL, 0},
+    {207, "pendulum",       NULL, SCENE_MAPOBJ_PENDULUM,  420.0f, NULL, 0},
+    {208, "rotary_room",    NULL, SCENE_MAPOBJ_ROTARY,    420.0f, NULL, 0},
+    {209, "rotary_bridge",  NULL, SCENE_MAPOBJ_ROTARY,    520.0f, NULL, 0},
+    {210, "dram",           NULL, SCENE_MAPOBJ_DRAM,      420.0f, NULL, 0},
+    {303, "earthen_pipe1",  NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f, NULL, 0},
+    {308, "cow",            NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f, NULL, 0},
+    {320, "chandelier",     NULL, SCENE_MAPOBJ_FIXED,     420.0f, NULL, 0},
+    {337, "picture1",       NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    {338, "picture2",       NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    {340, "RainStar",       NULL, SCENE_MAPOBJ_RAINSTAR,  520.0f, NULL, 0},
+    {343, "TownMonte",      NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f, NULL, 0},
+    {408, "mkd_ef_bubble",  NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f, NULL, 0},
+    {420, "mkd_ef_burner",  NULL, SCENE_MAPOBJ_BILLBOARD, 320.0f, NULL, 0},
+    {424, "bound",          NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    {425, "flipper",        NULL, SCENE_MAPOBJ_FLIPPER,   320.0f, NULL, 0},
+    {429, "sun",            NULL, SCENE_MAPOBJ_BILLBOARD, 900.0f, NULL, 0},
+    {436, "cream",          NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    {437, "berry",          NULL, SCENE_MAPOBJ_FIXED,     320.0f, NULL, 0},
+    /* Fase 17: kinds moveis desenhados do estado (race.mapobj).
+     * model2/model3 = partes (pneu, topo, boca/cabeca, corrente).
+     * O main monta instancias SCENE_MAPOBJ_STATE por frame e pula
+     * estes kinds na lista anim (race_mapobj_kind_draws_from_state).
+     * 408/420/424/425/429/436/437 acima ficam so p/ compatibilidade
+     * da tabela; quem desenha e o estado. */
+    {105, "balloon",        NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 0},
+    {107, "shine16",        "shine_balloon", SCENE_MAPOBJ_STATE, 420.0f, "shine", 1},
+    {202, "koopa_block",    NULL, SCENE_MAPOBJ_STATE,     520.0f, NULL, 0},
+    {303, "earthen_pipe1",  NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {313, "kamome",         NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {315, "teresa",         NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {316, "bakubaku",       NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {344, "airship",        NULL, SCENE_MAPOBJ_STATE,     900.0f, NULL, 0},
+    {401, "kuribo",         NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {402, "rock",           NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {403, "dossun",         NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {405, "truck_a",        "car_tire", SCENE_MAPOBJ_STATE, 520.0f, NULL, 0},
+    {406, "wanwan",         "wanwan_chain", SCENE_MAPOBJ_STATE, 420.0f, "wanwan_kui", 0},
+    {409, "choropu",        NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {410, "car_a",          "car_tire", SCENE_MAPOBJ_STATE, 520.0f, NULL, 0},
+    {411, "pukupuku",       NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {412, "bus_a",          "car_tire", SCENE_MAPOBJ_STATE, 520.0f, NULL, 0},
+    {413, "sman_bottom",    "sman_top", SCENE_MAPOBJ_STATE, 320.0f, NULL, 1},
+    {414, "kanoke_64",      NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 0},
+    {415, "basabasa",       NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {417, "NsKiller1",      NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {418, "NsKiller2",      NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {419, "move_tree",      NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {421, "wanwan",         NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {422, "ob_pakkun_sf",   NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {423, "cover",          "poo", SCENE_MAPOBJ_STATE,    320.0f, "hole", 0},
+    {426, "PakkunBody",     "PakkunMouth", SCENE_MAPOBJ_STATE, 420.0f, "PakkunZHead", 0},
+    {427, "FireBall",       NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {428, "crab",           "crab_hand", SCENE_MAPOBJ_STATE, 320.0f, NULL, 1},
+    {430, "FireBall",       NULL, SCENE_MAPOBJ_STATE,     320.0f, NULL, 1},
+    {431, "fireball2",      NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 1},
+    {432, "IronBall",       NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {433, "rock2",          NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
+    {434, "sanbo_b",        "sanbo_h", SCENE_MAPOBJ_STATE, 320.0f, NULL, 1},
+    {435, "IronBall",       NULL, SCENE_MAPOBJ_STATE,     420.0f, NULL, 0},
 };
 const int scene_mapobj_anim_kind_count =
     (int)(sizeof(scene_mapobj_anim_kinds) /
@@ -1253,6 +1294,13 @@ void scene_draw_mapobj_kind(Scene *sc, GSGLOBAL *gs,
         /* gear 203: settings[5]==0 -> gear_white (InitRotary) */
         if (kind == 203 && in->settings[5] == 0)
             model_name = info->model2;
+        /* fase 17 STATE: parte seleciona o modelo */
+        if (info->mode == SCENE_MAPOBJ_STATE) {
+            if (in->part == 1 && info->model2)
+                model_name = info->model2;
+            else if (in->part == 2 && info->model3)
+                model_name = info->model3;
+        }
         SceneModel *sm = find_mapobj_model(sc, model_name, 0);
         if (!sm) continue;
         float scale[3] = { in->scale[0], in->scale[1], in->scale[2] };
@@ -1265,6 +1313,12 @@ void scene_draw_mapobj_kind(Scene *sc, GSGLOBAL *gs,
                          in->rot_deg[2] };
         float pos[3] = { in->pos[0], in->pos[1], in->pos[2] };
         int anim_frame = frame;
+        if (info->mode == SCENE_MAPOBJ_STATE &&
+            (info->billboard || in->billboard)) {
+            float dx = cam->pos[0] - pos[0];
+            float dz = cam->pos[2] - pos[2];
+            rot[1] = atan2f(-dx, dz) / DEG2RAD;
+        }
         switch (info->mode) {
         case SCENE_MAPOBJ_BILLBOARD: {
             float dx = cam->pos[0] - pos[0];
@@ -1321,7 +1375,16 @@ void scene_draw_mapobj_kind(Scene *sc, GSGLOBAL *gs,
         for (int c = 0; c < 3; c++)
             for (int r = 0; r < 3; r++)
                 m.m[r][c] *= scale[c];
-        draw_mapobj_model_at(sc, gs, cam, stats, sm, &m, anim_frame);
+        if (info->mode == SCENE_MAPOBJ_STATE && in->alpha >= 0 &&
+            in->alpha < 31) {
+            mesh_env_set_alpha_scale(in->alpha / 31.0f);
+            draw_mapobj_model_at(sc, gs, cam, stats, sm, &m,
+                                 anim_frame);
+            mesh_env_set_alpha_scale(0.0f);
+        } else {
+            draw_mapobj_model_at(sc, gs, cam, stats, sm, &m,
+                                 anim_frame);
+        }
     }
 }
 

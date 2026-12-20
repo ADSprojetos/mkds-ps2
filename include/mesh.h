@@ -251,6 +251,9 @@ typedef struct {
     float alpha_scale;         /* fase 9: 0 = 1; Teresa alpha/31 */
 } MeshEnv;
 void mesh_set_env(const MeshEnv *env);
+/* Fase 17: alpha_scale do env corrente sem trocar o resto
+ * (MapObj com alpha proprio: teresa/basabasa/itembox). 0 = 1. */
+void mesh_env_set_alpha_scale(float scale);
 
 /* Densidade de fog GX 0..127 p/ profundidade de view z (unidades de
  * mundo), com interpolacao entre entradas da tabela. Exposta p/ teste. */
@@ -264,6 +267,13 @@ float mesh_fog_density(const MeshEnv *env, float z);
  * E o criterio da subdivisao adaptativa. Exposto p/ teste. */
 float mesh_fog_tri_error(const MeshEnv *env, const float z[3],
                          const float d[3]);
+/* Fase 17: vies minimax por triangulo p/ o F do GS: devolve o
+ * delta a somar as 3 densidades emitidas (centra os extremos
+ * com sinal do erro Gouraud; limitado p/ nao sair de [0,127])
+ * e o residuo pos-vies exato em residual_out (pre-quantizacao
+ * do F u8). E o que o emit_tri aplica; exposto p/ teste. */
+float mesh_fog_tri_bias(const MeshEnv *env, const float z[3],
+                        const float d[3], float *residual_out);
 /* Coeficiente F do GS (255 = sem fog, 0 = cor cheia do fog) p/ uma
  * densidade GX 0..127, e o valor do registrador FOGCOL (RGB 0..255 a
  * partir do fog_color 0..128). Expostos p/ teste no host. */

@@ -999,7 +999,12 @@ static const char *bmg_rule(int idx, const char *fallback)
  *    select_race_rule_multi_s (variante multiplayer da tela
  *    ja aplicada; rotulos em x250..305/y250 fora da tela),
  *    ending_thanks_00/01 (creditos: nao ha tela de creditos
- *    no MenuScreen), Mission_run_MSsel_m (descricao da
+ *    no MenuScreen; fase 17 conferiu o asset -- _01 "Thanks
+ *    for playing!" em (128,23) -> (320,70) caberia na tela de
+ *    creditos do main, mas o momento/tela original nao esta
+ *    na decompilacao disponivel e o roll daqui e' layout
+ *    proprio: aplicar inventaria o quando), Mission_run_MSsel_m
+ *    (descricao da
  *    missao (23,112)->(98,258) sobre a grade; o BMG mission
  *    0..62 existe mas termina em escape nao expandido
  *    (contagem/objeto da missao), mostrar cortado ou

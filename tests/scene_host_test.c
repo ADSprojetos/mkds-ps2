@@ -233,6 +233,37 @@ int main(int argc, char **argv)
                   mesh_fog_tri_error(&env, zdeep, ddeep) > 10.0f,
                   "mesh_fog_tri_error: plano=0, profundo=%.1f",
                   mesh_fog_tri_error(&env, zdeep, ddeep));
+            /* Fase 17: vies minimax corta o residuo ~pela metade
+             * sem subdivisao (erro uni-sinal); plano = vies 0. */
+            {
+                /* tri moderado (sem saturar em 127): o profundo
+                 * 10..200 tem E bi-sinal e vies limitado pela
+                 * saturacao -- residuo dele so cai com split. */
+                float zmod[3] = { 15, 50, 50 };
+                float dmod[3];
+                for (int k = 0; k < 3; k++)
+                    dmod[k] = mesh_fog_density(&env, zmod[k]);
+                float res = -1.0f, res_flat = -1.0f;
+                float delta = mesh_fog_tri_bias(&env, zmod, dmod,
+                                                &res);
+                float dflat_delta = mesh_fog_tri_bias(&env, zflat,
+                                                      dflat,
+                                                      &res_flat);
+                float err = mesh_fog_tri_error(&env, zmod, dmod);
+                CHECK(res >= 0.0f && res <= err * 0.55f &&
+                      delta != 0.0f,
+                      "fog vies minimax: erro %.1f -> residuo %.1f "
+                      "(delta %.1f)", err, res, delta);
+                CHECK(dflat_delta == 0.0f && res_flat < 0.01f,
+                      "fog vies plano: delta 0, residuo %.2f",
+                      res_flat);
+                /* densidades emitidas com vies ficam em [0,127] */
+                int in_range = 1;
+                for (int k = 0; k < 3; k++)
+                    if (dmod[k] + delta < 0.0f ||
+                        dmod[k] + delta > 127.0f) in_range = 0;
+                CHECK(in_range, "fog vies nao satura vertice");
+            }
         }
         CHECK(mesh_env_fog_force() == MESH_FOG_FORCE_ON,
               "force do chamador restaurado apos course_V");

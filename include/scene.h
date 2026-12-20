@@ -218,7 +218,9 @@ enum {
     SCENE_MAPOBJ_DRAM,         /* giro em X (settings, sem sorteio) */
     SCENE_MAPOBJ_RAINSTAR,     /* yaw += 0x111/frame (u16 DS) */
     SCENE_MAPOBJ_FLIPPER,      /* angulo de repouso +-45 (settings[0]) */
-    SCENE_MAPOBJ_WATER         /* planos A/C + altura/circulo (kind) */
+    SCENE_MAPOBJ_WATER,        /* planos A/C + altura/circulo (kind) */
+    SCENE_MAPOBJ_STATE         /* fase 17: pos/rot/scale finais do
+                                  estado (race.mapobj/pools) */
 };
 typedef struct {
     int kind;                  /* kind OBJI (gMapObjectKindRows) */
@@ -226,6 +228,8 @@ typedef struct {
     const char *model2;        /* 2o modelo (agua C) ou NULL */
     int mode;                  /* SCENE_MAPOBJ_* */
     float draw_dist;           /* culling por distancia (unid. modelo) */
+    const char *model3;        /* fase 17: 3a parte (part=2) ou NULL */
+    int billboard;             /* fase 17: quad encarando a camera */
 } SceneMapObjKind;
 typedef struct {
     float pos[3];              /* OBJI pos (unid. modelo) */
@@ -233,6 +237,11 @@ typedef struct {
     float rot_deg[3];          /* OBJI rotacao X/Y/Z em graus */
     s16 settings[8];           /* OBJI settings (OBJIX) */
     int group_index;           /* OBJI groupIndex (-1 = sem grupo) */
+    int part;                  /* fase 17 STATE: 0=model 1=model2
+                                  2=model3 */
+    int alpha;                 /* fase 17 STATE: 0..31, 31=opaco;
+                                  -1 = nao mexer */
+    int billboard;             /* fase 17 STATE: forca billboard Y */
 } SceneMapObjInstance;
 extern const SceneMapObjKind scene_mapobj_anim_kinds[];
 extern const int scene_mapobj_anim_kind_count;

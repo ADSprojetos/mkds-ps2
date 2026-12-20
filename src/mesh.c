@@ -273,8 +273,11 @@ static void flush_out(DrawCtx *d)
     d->out_count = 0;
 }
 
-static void emit_vertex(DrawCtx *d, const TVert *v)
+static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
 {
+#ifdef SHIM_GSKIT_H
+    (void)fog_bias; /* host: F nao emitido, residuo vai nas stats */
+#endif
     if (d->out_count >= OUT_VERTS) flush_out(d);
     float inv_z = 1.0f / v->z;
     float sx = d->cx + d->focal * v->x * inv_z;
@@ -306,7 +309,9 @@ static void emit_vertex(DrawCtx *d, const TVert *v)
          * tem lista STQ com fog, mas o PRIM dele ja leva o FGE.
          * Vertice sem fog num range com fog (cache entre ranges)
          * leva F=255 em vez de herdar o F do vertice anterior. */
-        int f = v->fog_on ? mesh_fog_gs_f(v->fog_d) : 255;
+        /* Fase 17: vies minimax por triangulo (emit_tri) so no F;
+         * o alpha acima segue a densidade exata do vertice. */
+        int f = v->fog_on ? mesh_fog_gs_f(v->fog_d + fog_bias) : 255;
         o->xyz2.xyz.z = (u32)iz | ((u32)f << 24);
         o->xyz2.tag = GS_XYZF2;
     }
@@ -405,7 +410,8 @@ static int clip_polygon(const Planes *pl, TVert *poly, int n)
  * Custo: ~1 iteracao por no da tabela cruzado pela aresta (tipico
  * 0-4; teto 32), sem nenhuma divisao de densidade por amostra. */
 static float fog_edge_error(const MeshEnv *env, float za, float da,
-                            float zb, float db, float *s_out)
+                            float zb, float db, float *s_out,
+                            float *emin_out, float *emax_out)
 {
     float wa = 1.0f / za, wb = 1.0f / zb;
     float dw = wb - wa, dd = db - da;
@@ -439,11 +445,14 @@ static float fog_edge_error(const MeshEnv *env, float za, float da,
         cand[j + 1] = v;
     }
     float best = 0.0f, best_s = 0.5f;
+    float emin = 0.0f, emax = 0.0f; /* extremos com sinal (fase 17) */
     for (int i = 0; i < nc; i++) {
         float s = cand[i];
         float real = mesh_fog_density(env, 1.0f / (wa + s * dw));
-        float e = real - (da + s * dd);
-        if (e < 0.0f) e = -e;
+        float es = real - (da + s * dd);
+        if (es < emin) emin = es;
+        if (es > emax) emax = es;
+        float e = es < 0.0f ? -es : es;
         if (e > best) { best = e; best_s = s; }
         if (i + 1 >= nc || dw == 0.0f || dd == 0.0f) continue;
         /* raiz de E' dentro do segmento (s, cand[i+1]) */
@@ -460,11 +469,15 @@ static float fog_edge_error(const MeshEnv *env, float za, float da,
         float sstar = (wstar - wa) / dw;
         if (sstar <= s || sstar >= cand[i + 1]) continue;
         float real2 = mesh_fog_density(env, 1.0f / wstar);
-        float e2 = real2 - (da + sstar * dd);
-        if (e2 < 0.0f) e2 = -e2;
+        float es2 = real2 - (da + sstar * dd);
+        if (es2 < emin) emin = es2;
+        if (es2 > emax) emax = es2;
+        float e2 = es2 < 0.0f ? -es2 : es2;
         if (e2 > best) { best = e2; best_s = sstar; }
     }
     if (s_out) *s_out = best_s;
+    if (emin_out) *emin_out = emin;
+    if (emax_out) *emax_out = emax;
     return best;
 }
 
@@ -474,10 +487,49 @@ float mesh_fog_tri_error(const MeshEnv *env, const float z[3],
     float err = 0.0f;
     for (int k = 0; k < 3; k++) {
         int j = (k + 1) % 3;
-        float e = fog_edge_error(env, z[k], d[k], z[j], d[j], NULL);
+        float e = fog_edge_error(env, z[k], d[k], z[j], d[j], NULL,
+                                 NULL, NULL);
         if (e > err) err = e;
     }
     return err;
+}
+
+/* Fase 17 frente fog: vies minimax por triangulo. O erro Gouraud
+ * E(p)=D(z(p))-L(p) tem extremos (com sinal) nas arestas; somar
+ * delta=(emax+emin)/2 a densidade dos 3 vertices (vertices nao sao
+ * compartilhados na lista emitida, entao o vies e' por triangulo e
+ * nao custa tri/DMA) centra o erro: residuo=(emax-emin)/2, metade
+ * do erro quando E e' uni-sinal (o caso tipico da tabela curva).
+ * delta e' limitado p/ nenhuma densidade sair de [0,127] (saturar
+ * um vertice quebraria a conta); com o limite ativo o residuo e'
+ * max(|emax-delta|,|emin-delta|), ainda exato. Devolve delta e,
+ * se residual_out, o residuo pos-vies (pre-quantizacao do F u8,
+ * que soma <=0,25/127 como antes). */
+float mesh_fog_tri_bias(const MeshEnv *env, const float z[3],
+                        const float d[3], float *residual_out)
+{
+    float emin = 0.0f, emax = 0.0f, dmin = d[0], dmax = d[0];
+    for (int k = 1; k < 3; k++) {
+        if (d[k] < dmin) dmin = d[k];
+        if (d[k] > dmax) dmax = d[k];
+    }
+    for (int k = 0; k < 3; k++) {
+        int j = (k + 1) % 3;
+        float lo, hi;
+        fog_edge_error(env, z[k], d[k], z[j], d[j], NULL, &lo, &hi);
+        if (lo < emin) emin = lo;
+        if (hi > emax) emax = hi;
+    }
+    float delta = (emax + emin) * 0.5f;
+    if (delta < -dmin) delta = -dmin;
+    if (delta > 127.0f - dmax) delta = 127.0f - dmax;
+    if (residual_out) {
+        float r1 = emax - delta, r2 = emin - delta;
+        if (r1 < 0.0f) r1 = -r1;
+        if (r2 < 0.0f) r2 = -r2;
+        *residual_out = r1 > r2 ? r1 : r2;
+    }
+    return delta;
 }
 
 /* Emite 1 triangulo ja clipado, subdividindo quando o fog Gouraud
@@ -551,9 +603,24 @@ float mesh_fog_tri_error(const MeshEnv *env, const float z[3],
  * 1,1/127 em tri visivel de area >8 px^2 + speck de area
  * <=8 px^2 (ate 47/127 em <=8 px) + quantizacao do F u8
  * (~0,25/127). Nao e o por-pixel do DS; e o teto do GS com
- * DMA finito, agora medido no limite do orcamento. */
+ * DMA finito, agora medido no limite do orcamento.
+ * Fase 17: vies minimax por triangulo (mesh_fog_tri_bias) --
+ * o erro E=D-L e' uni-sinal no caso tipico, entao centrar os
+ * extremos com sinal nas densidades emitidas corta o residuo
+ * ~pela metade sem tri/DMA extra (vertices nao compartilhados
+ * na lista). Limiar 1,1 -> 0,6/127 (residuo pos-vies) com o
+ * mesmo custo medido nas 5 pistas (assets fase 16, views
+ * EPOI corrida/intro/8 yaws): residuo 1,1 -> 0,6 nas 5;
+ * mansion subdiv media 443->434, max 902->877, DMA media
+ * 127->126 KB; desert/rainbow/old_choco/mini subdiv media
+ * 13/35/61/232 -> 10/39/64/235, DMA media dentro de +-0,5 KB;
+ * varreduras de aresta/view ~neutras (mansion 3013->2971;
+ * demais +33..123), stop_budget=stop_depth=0 nas 5. O vies
+ * tambem vale p/ o speck <=8 px^2 (nao medido: stats excluem)
+ * e p/ o fade do trovao (mesma tabela/env). Resta: 0,6/127 +
+ * speck + quantizacao do F u8 (~0,25/127). */
 #ifndef FOG_SUBDIV_ERR
-#define FOG_SUBDIV_ERR 1.1f
+#define FOG_SUBDIV_ERR 0.6f
 #endif
 #ifndef FOG_SUBDIV_EDGE_PX
 #define FOG_SUBDIV_EDGE_PX 3.0f
@@ -579,29 +646,46 @@ static void emit_tri(DrawCtx *d, const TVert tri0[3], int depth0)
     TVert tri[3];
     int depth = s_fog_stack[--sp].depth;
     memcpy(tri, s_fog_stack[sp].tri, sizeof(tri));
+    float fog_bias = 0.0f; /* fase 17: vies minimax deste tri */
     if (d->fog_gs && tri[0].fog_on && tri[1].fog_on &&
         tri[2].fog_on) {
         float dens[3] = { tri[0].fog_d, tri[1].fog_d, tri[2].fog_d };
         /* Atalho: tabela monotona (modos GX e fade sao) + densidades
          * exatas nos vertices => erro <= spread. Sem isso, todo tri
          * com fog pagaria a varredura de nos das 3 arestas. */
-        float spread = dens[0];
+        float dmax = dens[0];
         float dmin = dens[0];
         for (int k = 1; k < 3; k++) {
-            if (dens[k] > spread) spread = dens[k];
+            if (dens[k] > dmax) dmax = dens[k];
             if (dens[k] < dmin) dmin = dens[k];
         }
-        spread -= dmin;
+        float spread = dmax - dmin;
         float err = 0.0f, err_s = 0.5f;
         int ea = 0, eb = 1;
         if (!d->fog_mono || spread > FOG_SUBDIV_ERR) {
+            /* Fase 17: extremos com sinal -> vies minimax
+             * (mesh_fog_tri_bias); err vira o residuo POS-vies,
+             * que e' o criterio de split e o residuo das stats.
+             * O atalho spread<=limiar segue sem varredura: nele
+             * |E|<=spread<=limiar ja sem vies. */
+            float emin = 0.0f, emax = 0.0f, eabs = 0.0f;
             for (int k = 0; k < 3; k++) {
                 int j = (k + 1) % 3;
-                float es;
+                float es, lo, hi;
                 float e = fog_edge_error(&s_env, tri[k].z, dens[k],
-                                         tri[j].z, dens[j], &es);
-                if (e > err) { err = e; err_s = es; ea = k; eb = j; }
+                                         tri[j].z, dens[j], &es,
+                                         &lo, &hi);
+                if (lo < emin) emin = lo;
+                if (hi > emax) emax = hi;
+                if (e > eabs) { eabs = e; err_s = es; ea = k; eb = j; }
             }
+            fog_bias = (emax + emin) * 0.5f;
+            if (fog_bias < -dmin) fog_bias = -dmin;
+            if (fog_bias > 127.0f - dmax) fog_bias = 127.0f - dmax;
+            float r1 = emax - fog_bias, r2 = emin - fog_bias;
+            if (r1 < 0.0f) r1 = -r1;
+            if (r2 < 0.0f) r2 = -r2;
+            err = r1 > r2 ? r1 : r2;
         } else {
             err = spread; /* teto do erro; residuo real <= isto */
         }
@@ -711,9 +795,9 @@ static void emit_tri(DrawCtx *d, const TVert tri0[3], int depth0)
         }
     }
     if (d->fog_gs && d->stats) d->stats->fog_tris++;
-    emit_vertex(d, &tri[0]);
-    emit_vertex(d, &tri[1]);
-    emit_vertex(d, &tri[2]);
+    emit_vertex(d, &tri[0], fog_bias);
+    emit_vertex(d, &tri[1], fog_bias);
+    emit_vertex(d, &tri[2], fog_bias);
     }
 }
 
@@ -778,6 +862,10 @@ void mesh_set_env(const MeshEnv *env)
         s_env_on = 1;
         if (s_fade_active) fade_apply(&s_env, env);
     } else s_env_on = 0;
+}
+void mesh_env_set_alpha_scale(float scale)
+{
+    s_env.alpha_scale = scale;
 }
 
 int mesh_env_fog_force(void)
