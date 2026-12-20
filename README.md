@@ -81,3 +81,15 @@ Work in progress, developed iteratively with real-hardware testing. Known remain
 ## Legal
 
 This is a clean-room-style homebrew port for personal use. **No Nintendo assets, ROMs or copyrighted data are included in this repository** — everything game-specific is generated locally from a ROM you dump yourself. Mario Kart is a trademark of Nintendo. This project is not affiliated with or endorsed by Nintendo or Sony.
+
+## Credits and references
+
+This project was built with AI assistance, directed and tested on real hardware by a beginner learning programming. It stands on the shoulders of:
+
+- **mkds-main** — Mario Kart DS decompilation (logic and constants reference)
+- **DS-Kart-Recompiled** — C recompilation project (strategy reference)
+- **MKDSrust** — Rust PC version (single-screen HUD/minimap layout reference)
+- **ps2sdk / gsKit / ps2dev** — PlayStation 2 homebrew toolchain and libraries
+- Spriters Resource / Models Resource — appearance comparison only; no assets taken
+
+No Nintendo assets are included. Everything game-specific is generated from your own European ROM.
