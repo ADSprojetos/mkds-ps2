@@ -1,0 +1,6319 @@
+/* race.c - ver race.h. Fisica nativa fx32 a 60 Hz (1 passo/vsync),
+ * colisao contra os triangulos KCL reais da pista (race.mk2r),
+ * bots seguindo EPOI/NKM, volta/posicao por checkpoints CPOI.
+ * Constantes calibradas p/ unidades de modelo (mundo/16): pista
+ * Figure-8 tem ~470 unid. de largura; kart ~2 unid. Velocidade max.
+ * 0,62 unid/frame = 37 unid/s. Nao e' o codigo ARM original: e'
+ * logica nativa guiada pela decompilacao (docs/ANALISE-RECOMPILADOS.md),
+ * com drift/mini-turbo/snaking nas regras do MKDS. */
+/* ---- Fase 10 frente A: staff ghost bit-exato (experimentos) ----
+ * Harness tests/ghost_harness.c, assets-fase9, 32 ghosts.
+ * Baseline fase 9: terminam 0/32 dist=56695 cp=1708 drifts=630
+ * boosts=409.
+ * E1 variant bits 5..7 (era >>13): dist=56481 cp=1719 drifts=629
+ *   boosts=403. MANTIDO (bits provados na decompilacao; so g030
+ *   muda: cp 64->75). Jump pad usava sempre variant 4.
+ * E2 heading u16 quantizado: (a) yaw absoluto dist=53029 cp=1717;
+ *   (b) so incremento dist=52263 cp=1755 boosts=424; (c) estado
+ *   inteiro + ease arredondado dist=52865 cp=1736. REVERTIDO:
+ *   cp sobe pouco e dist cai ~3,6k (divergencia caotica; sem o
+ *   estado inteiro completo do DS a quantizacao parcial piora).
+ * E3 parede por esfera 3D (centro pos+(raio+0x400)*up, push do
+ *   ponto mais proximo, normal do plano mais fundo):
+ *   dist=55560 cp=1770 drifts=638 boosts=398. MANTIDO.
+ *   Variantes revertidas: push agregado max+min cp=1693; sem
+ *   subpassos XZ cp=1729 (agregado) / 1733 (sequencial).
+ * E4 chao por esfera (kinds COURSE_HIT_GROUND, superficie pelo
+ *   maior kind = PickCollisionHitValue, normal pela maior
+ *   penetracao): cp=1808 mas dist=44814 boosts=303 e frames no
+ *   ar 23k->57k. Variantes (push pela normal do plano, agregado,
+ *   candidatos 3x3, parede sem push Y, max-kind no snap) todas
+ *   com dist <=53,6k. REVERTIDO: sem tilt/order completos a
+ *   esfera perde contato e o kart nao acelera/carrega drift.
+ * E5 hitFactor completo (0xccd x forwardFactor todo frame de
+ *   contato, kind21 isento): dist=33345 cp=1621. So no primeiro
+ *   contato: dist=55325 cp=1719. REVERTIDO (ghost divergido fica
+ *   preso na parede; sem push/bounce bit-exatos o clamp trava).
+ * E6 respawn original (espera 120f + drop KTPJ +2,5, input
+ *   travado): dist=57498 boosts=412 mas cp=1645 (-125). Espera
+ *   30f: dist=58265 cp=1653. So drop KTPJ: dist=58110 cp=1655.
+ *   Trigger kind10/11: dist=44583 cp=1617. REVERTIDO: sem o slot
+ *   de respawn por checkpoint (nao vem no MK2R) e com trigger
+ *   tardio (queda de 8 unid.), a espera so consome frames da
+ *   gravacao. Conversor precisa exportar slot do CPOI/KTPJ.
+ * E7 canhao/attractor/flipper/plataforma/MapObj: sondagem sem
+ *   implementacao. Nenhum ghost alcanca kind15 (canhao) nem
+ *   kind17 (attractor) no estado atual; kind15 so existe em
+ *   t06/t11 e kind17 em t01. Bloqueio de asset: MK2R nao exporta
+ *   KTPC (keyed placements do canhao), settings do OBJI
+ *   (attractor id2 forca/indice, flipper id425, rotary/bridge/
+ *   dram/bound) nem KCL/path dos objetos. OBJI so traz
+ *   posicao/escala/id/yaw. Sem isso nao ha como medir fiel.
+ * E8 tilt (blend da normal, fator ate 0x1ec/0x4cd): ghost
+ *   dist=57983 cp=1756 boosts=420, mas jogador autopilot do
+ *   race_host_test regrediu 118s->152s e cp caiu vs sem tilt.
+ *   Variante so-esfera: dist=53728 cp=1742, jogador 155s.
+ *   REVERTIDO (aproximacao de normal nao e' o quaternion).
+ * E9 fator de superficie congela no ar (RefreshKartSurface so
+ *   em contato): +82 dist/+3 cp sobre E8. MANTIDO.
+ * E10 bounce com atraso de 2 frames (mPrevPrevHitVelocity):
+ *   cp +10, dist -540 sobre E8+E9. MANTIDO.
+ * E11 jump pad acelera no ar (+0x1000/frame): neutro nos 32
+ *   (pads nao alcancados ou ja no limite). MANTIDO (fiel).
+ * E12 decremento do boost no fim do frame: dist=55802
+ *   cp=1737. REVERTIDO. E13 bounce de pouso (ApplyKartLanding,
+ *   >25f no ar): dist=56860 cp=1742 sobre E8..E11. REVERTIDO.
+ *   E14 curva de aceleracao exata FX_Div: cp=1727. REVERTIDO.
+ * E15 diagnostico alinhamento de teclas: -1f cp=1700, +1f
+ *   cp=1705, atual e' o melhor. Sem mudanca.
+ * RESULTADO fase 10A (E1+E3+E9+E10+E11): terminam 0/32
+ *   dist=55428 cp=1766 drifts=638 boosts=414 coll=389 resp=67
+ *   offroad=58577 air=22245. Vs baseline: cp +58, boosts +5,
+ *   drifts +8, respawns -31, dist -1267 (menos voltas/looping:
+ *   dist sozinha nao e' progresso; cp e' a metrica de avanco).
+ *   race_host_test OK, jogador 118,0s (baseline 117,6s).
+ * Bloqueios p/ bit-exato (conversor, outra frente): params
+ *   truncados >>4 (raio/velocidades/aceleracoes perdem bits),
+ *   KTPC do canhao, slot respawn CPOI/KTPJ, settings/path/KCL
+ *   de MapObj (attractor/flipper/plataformas). */
+/* ---- Fase 10 frente D: dados do conversor (trailer GHO1) ----
+ * Conversor grava trailer GHO1 apos o FOG1 (runtime antigo ignora;
+ * loader novo com fallback p/ asset antigo): KPX params crus fx12
+ * mundo (sem >>4), CPOIX (number/respawnSlot/flags/links/direcao/
+ * soma), KTPJX (rotacao completa/pointIndex/itemPointIndex/slot),
+ * KTPC (placements do canhao), OBJIX (rotacao/escala completas,
+ * groupIndex, settings[8], timeAttackFlags), PATH/POIT.
+ * Medicoes 32 ghosts, assets-fase10 vs baseline fase 10A
+ * (dist=55428 cp=1766 boosts=414 resp=67 air=22245):
+ * D1 accel fracionario exato (speed+frac/16 = fx12 mundo):
+ *   dist=54258 cp=1722 boosts=386. +base arredondado do cru:
+ *   dist=55590 cp=1763 boosts=395 resp=88. +giro x16 cru
+ *   (turn/driftTurn/turnStep): dist=53868 cp=1756 boosts=379.
+ *   REVERTIDO (cp/boosts pioram; jogador autopilot 118,0->115,6s
+ *   mostra que a aceleracao truncada compensava outras
+ *   aproximacoes). Export/loader ficam p/ religar quando o resto
+ *   estiver exato. Base crua exata mantida so no ai_limit dos bots
+ *   (neutro nos testes).
+ * D2 respawn slot exato (CPOI respawnSlot -> KTPJ mSlot, drop
+ *   +2,5, yaw do registro): sozinho dist=57640 cp=1672 boosts=441
+ *   air=15130; com espera original 120f: dist=56363 cp=1675
+ *   boosts=434; D1+D2+espera: dist=55722 cp=1692 boosts=422.
+ *   Mesmo padrao do E6 mesmo com slot exato: dist/boosts sobem,
+ *   cp cai (respawn fiel volta ao inicio do quarto de volta; o
+ *   centro do checkpoint antigo avancava o progresso). Variante
+ *   slot do PROXIMO checkpoint cp=1742 rejeitada: infiel (pula um
+ *   quarto; mCheckpoint original e' o ultimo cruzado, slots sao
+ *   por quarto de volta). REVERTIDO pela regra cp; dados ficam.
+ * D3 canhao KTPC (kind15 -> voo reto 0x1e000 mundo/frame ate o
+ *   placement chave 0, AdvanceKartToKeyedPlacement) + attractor
+ *   kind17 (OBJI id2 settings[0]=indice, [1..3]=forca por cc;
+ *   pull 0x333/frame ate forca*150, decay x0xf33): MANTIDOS.
+ *   Ghosts: dist=55463 (+35) cp=1766 boosts=414 drifts=639
+ *   (canhao nao alcancado pelos ghosts, como no E7; attractor
+ *   toca pouco). race_host_test jogador 118,0s, bots volta 3.
+ * Resta: flipper/plataformas/MapObj KCL+path ligados (settings/
+ *   PATH/POIT exportados, sem ligacao), religar D1/D2 quando a
+ *   fisica estiver mais exata. */
+/* ---- Fase 11 frente A: estado DS conjunto ----
+ * Portados juntos (decompilacao kart_motion/kart_velocity/ITCM):
+ * tilt quaternion (airTiltQuat up->normal, blend 0x14 ate
+ * 0x1ec/0x4cd, air tilt +-0x157c c/ input vertical do ghost),
+ * rows do combined quat, mForward=cross(row0,groundNormal),
+ * groundFactor, turnedForward por mTurnAngle, esfera
+ * CollideSphereWithCourse completa (push agregado chao/parede,
+ * kind16 extra, lowestOffset, pointMotion, Pick por maior bit),
+ * hitFactor todo frame de contato, ordem prevValues->motion->
+ * collision->orientation (drift nasce/termina no motion, boost
+ * decrementa no forward-speed, superficie refresca na colisao,
+ * fila do bounce no inicio). Baseline fase 10 (assets-fase10):
+ * dist=55463 cp=1766 drifts=639 boosts=414 coll=390 resp=67
+ * offroad=58577 air=22258.
+ * Conjunto completo: dist=24575 cp=1653 drifts=146 boosts=129
+ * coll=266 resp=109 air=36815. REVERTIDO em parte: a esfera
+ * agregada + hitFactor travam o ghost divergido na parede
+ * (mesmo mecanismo do E5; no DS o kart de frente tambem trava,
+ * a chave e' nao divergir p/ a parede) e perdem contato de
+ * chao em inclinacao/cachoeira (g001 kind17: cai e respawna;
+ * drifts 639->146). Ablacoes: sem esfera cp=1722 boosts=224;
+ * sem hitFactor cp=1625 air=57560; sem tilt cp=1490; sem
+ * ordem cp=1579. Sub-ablacoes da ordem (sem esfera): drift
+ * termina em contato e' o maior dano (desligar: boosts
+ * 224->445); boost decrementa no forward-speed tambem piora
+ * (desligar junto: cp=1815). Fila do bounce no inicio ajuda
+ * (cp +49). Manter bit4 na query: cp=1658 (neutro, fiel fica).
+ * MANTIDO (padrao): tilt/quaternion/forward/groundFactor/
+ * turnedForward + drift nasce no motion (arma em queda, hop
+ * turnAngle) + fila do bounce no inicio + superficie/painel/
+ * jump/attractor na colisao quando esfera ligada; esfera,
+ * hitFactor, boost-dec e drift-end-contact ficam no codigo
+ * atras de DS11_SPHERE/DS11_BOOSTDEC/DS11_DRIFTEND_CONTACT=0
+ * p/ religar quando o resto estiver bit-exato.
+ * RESULTADO fase 11A: dist=55538 cp=1815 drifts=671
+ * boosts=430 coll=436 resp=91 offroad=56904 air=20121
+ * (cp +49, boosts +16, drifts +32, dist +75; resp +24 pior).
+ * Jogador autopilot: 118,03s -> 125,92s (volta 4, posicao 1,
+ * RESULTADO OK; agora drifta 3x, antes 0 -- piloto de teste
+ * calibrado p/ fisica antiga; ablar drift-start/turnedForward
+ * quebra ghosts e jogador, sao essenciais).
+ * Resta p/ conjunto completo: estado inteiro fx12 mundo sem
+ * truncamento (D1), giro/heading exatos, respawn fiel (D2),
+ * MapObj flipper/plataformas, tilt do jogador (RaceInput2.tilt
+ * sem fio no main), bits verticais do ghost nao confirmados
+ * (0x40=cima assumido, GHOST_TILT_SWAP). */
+/* ---- Fase 12 frente A: D1+D2+giro exatos, esfera religada ----
+ * Portados atras de toggles DS12_* (todos padrao 0; com todos
+ * desligados o harness reproduz a fase 11 bit a bit):
+ * DS12_PARAMS: params crus KPX fx12 mundo sem truncamento --
+ *   base/limite (aninhamento mul12 da decompilacao, escala de
+ *   cilindrada, painel/boost x0x14cd piso 0x8800), ratio FX_Div,
+ *   forward speed (curva 2 trechos FX_Div, re mul12r, freio
+ *   -0x19a, boost 0x1000, jump +0x1000, braking x0xfae, coast
+ *   x mForwardSpeedFactor, slow-stop x0xe66), clamp
+ *   LimitKartForwardSpeedAndGetScaled (hitFactor/pull, deadband
+ *   0x19a, scaled mul12r, reducao turnRatio >0x3000) e
+ *   velocidade mul12(eased,scaled_x)>>4.
+ * DS12_HEADING: giro em unidades u16/volta -- goal zera todo
+ *   frame, hop 0x168 + ease do rate, low-speed +-500/375,
+ *   taxa normal c/ reducao 0x96*ratio e escala <0x2000, ar
+ *   0x32 (drift no ar: goal 0 c/ steer, neutro sem steer),
+ *   drift into/neutral/driftRate, turnRatio +-0x666 decay
+ *   0xe6a, turnAngle 375/f ate 11000 (200 de volta), driftRate
+ *   decay 0xf33 piso 50, ease mul12r 0x666, turnAngle volta
+ *   pelo turnStep cru, headingRate de contato em unidades
+ *   (decay 0xe66, limiar 0x14, sinal do turnAngle corrigido:
+ *   DS nega se mTurnAngle>0 = drift direita = nosso <0).
+ * DS12_RESPAWN: trigger kind10/11 e y<0, slot do checkpoint
+ *   atual (ultimo cruzado) via CPOIX.respawnSlot, espera 121f
+ *   c/ input mascarado, kind10 slow-stop, kind11 velocityScale
+ *   x0xe66 ate 0x666 (agua variant<=1: gravidade 0, piso
+ *   0x19a), drop KTPJ do slot +2,5 c/ heading do registro,
+ *   sink -0x19a/f por 65f, landing limpa no contato.
+ * DS12_SURFACE_TIMING: RefreshKartSurface na colisao (target
+ *   surf_factor[grupo] c/ fator do personagem mul12r, suaviza
+ *   x1228 arredondado p/ baixo/na hora p/ cima, ease[grupo]
+ *   persistente, painel kind7/18/19 boost 60f, piso kind18).
+ * DS12_VERTICAL: mVerticalSpeed fx12 mundo (gravidade 0x2b9,
+ *   hop +0x21a2, reset chao -0xd9d/-0x2b9 kind19, jump table).
+ * DS12_SPAWN: offset lateral TT 0x800 mundo (-row0) no
+ *   race_place_kart_at_spawn.
+ * Medicoes 32 ghosts assets-fase11 (baseline fase 11:
+ * dist=55538 cp=1815 drifts=671 boosts=430 coll=436 resp=91
+ * offroad=56904 air=20121, terminam 0/32):
+ *   PARAMS    dist=55465 cp=1763 drifts=697 boosts=454 resp=75
+ *   HEADING   dist=55231 cp=1753 drifts=688 boosts=434 resp=79
+ *   SURFACE   dist=55481 cp=1792 drifts=663 boosts=461 resp=103
+ *   VERTICAL  dist=53759 cp=1810 drifts=778 boosts=391 resp=74
+ *   RESPAWN   dist=41671 cp=1758 drifts=488 boosts=303 resp=154
+ *   SPAWN     dist=55995 cp=1844 drifts=672 boosts=423 resp=90
+ *   P+H+S+V   dist=51825 cp=1741 drifts=704 boosts=367 resp=59
+ *   P+H+S+V+R dist=40869 cp=1728 drifts=490 boosts=292 resp=137
+ *     (c/ SPAWN) -- conjunto exato sem esfera piora cp/boosts.
+ *   Esfera religada: so esfera dist=25129 cp=1663 drifts=151
+ *   boosts=131; esfera+conjunto completo dist=25459 cp=1636
+ *   drifts=159 boosts=146 resp=105 air=32160; esfera sem
+ *   hitFactor dist=40663 cp=1797 boosts=256 resp=259 air=80837
+ *   (hitFactor e' o clamp que trava; sem ele a esfera perde
+ *   chao e voa). BOOSTDEC c/ conjunto: cp=1725 boosts=390.
+ *   DRIFTEND_CONTACT c/ conjunto: cp=1712 drifts=277 boosts=233.
+ * DECISAO (regra cp/boosts): nenhum toggle DS12/DS11 liga por
+ * padrao; o codigo exato fica atras dos toggles p/ religar
+ * quando a divergencia inicial fechar (posicao/velocidade em
+ * fx modelo sao 16x mais grossas que fx12 mundo, esfera e'
+ * float sobre triangulos quantizados, turnAngle inicial do
+ * drift ainda e' aproximado por diferenca de yaw, MapObj/
+ * flipper/plataformas incompletos). SPAWN e' a unica peca que
+ * melhora cp (+29, dist +457, boosts -7), mas quebra a
+ * assercao pos==spawn do race_host_test (teste de outra
+ * frente); ligar DS12_SPAWN=1 apos atualizar o teste.
+ * race_host_test t00: OK, jogador 125,92s (igual fase 11).
+ * Build EE de race.c: OK sem warnings. */
+/* ---- Fase 13 frente A: base numerica DS (subpixel/prisma) ----
+ * Construido atras de toggles DS13_* (todos padrao 0; com todos
+ * desligados o harness reproduz a fase 12 bit a bit):
+ * SUBPIXEL: mPos/mVelocity em fx12 mundo (pos_x/vel_x no
+ *   RaceKart; velocidade mul12(eased,scaled mundo)+push/hit/
+ *   point/pull sem truncar p/ modelo, integracao em subpassos
+ *   sem perder resto da divisao, push de parede/esfera acumula
+ *   fracao; pos[]/vel[] legados = >>4, escrita externa reancora).
+ * WALLCENTER: centro/prev da esfera de parede de pos_x.
+ * GROUND: query/snap de chao no XZ preciso (race_ground_x).
+ * TURNANGLE: angulo inicial do drift exato (AdvanceKartDrift:
+ *   hopStartForward x row2 projetado no hopStartUp).
+ * SPAWNX: offset TT 0x800 em pos_x sem truncar.
+ * PRISM: CollideSphereWithCourse inteiro (ITCM/sphere_
+ *   collision.c, queryFlags=1) com prisma KCL reconstruido dos
+ *   triangulos exportados (normais de borda cross(aresta,
+ *   normal) + third_offset no loader/mirror; RaceTri ganhou
+ *   edge_normal/third_offset). Sem MapObj (collision slots).
+ * Medicoes 32 ghosts assets-fase12 (baseline fase 12:
+ * dist=55995 cp=1844 drifts=672 boosts=423 coll=439 resp=90
+ * offroad=53849 air=20344, terminam 0/32):
+ *   SUBPIXEL          dist=56296 cp=1723 drifts=680 boosts=429
+ *                     offroad=52199 air=18044
+ *   +WALLCENTER       dist=56484 cp=1728 drifts=681 boosts=430
+ *   +SPAWNX           dist=56490 cp=1729 drifts=682 boosts=430
+ *   TURNANGLE so      dist=54230 cp=1817 drifts=668 boosts=423
+ *   SUB+WC+TURNANGLE  dist=57700 cp=1746 drifts=704 boosts=422
+ *   SUB+WC+GROUND     dist=56993 cp=1714 drifts=698 boosts=437
+ *   SUB+WC+G+TA       dist=56744 cp=1752 drifts=692 boosts=409
+ *   SUB+WC+PARAMS     dist=55725 cp=1753 boosts=436
+ *   SUB+WC+HEADING    dist=54146 cp=1750 boosts=430
+ *   SUB+WC+VERTICAL   dist=52805 cp=1742 boosts=395 resp=49
+ *   SUB+WC+SURFACE    dist=57043 cp=1717 boosts=445 air=15512
+ *   SUB+WC+P+H+V+S    dist=51879 cp=1742 boosts=382
+ *   SPHERE+PRISM      dist=23936 cp=1599 drifts=140 air=41601
+ *   SPHERE+PRISM+SUB  dist=26128 cp=1615 drifts=150 air=29710
+ *   SPHERE+PRISM+SUB+conjunto DS12+TA
+ *                     dist=29398 cp=1601 boosts=161 resp=597
+ *   (esfera float fase 11 p/ comparar: cp=1658 air=35711)
+ * MapObj/flipper: sondagem sem implementacao -- flipper id425
+ * so existe em t06 (2 unid. em x=+-18,8 z=218) e o g006 nunca
+ * chega la (loop de respawn em x~82, air=6762); sem alcance
+ * nao ha como medir (mesmo padrao do E7 fase 10).
+ * DECISAO (regra cp/boosts + jogador): nenhum toggle DS13 liga
+ * por padrao. A base precisa melhora dist/drifts/boosts/
+ * offroad/air mas cp cai em todas as combinacoes (divergencia
+ * caotica: as aproximacoes restantes -- vertices KCL/spawn
+ * quantizados no asset modelo<<4, tilt/forward float, ordem
+ * goal-antes-do-drift, MapObj -- compensavam o truncamento) e
+ * o jogador autopilot regrediu 125,92s->129,55s com SUBPIXEL+
+ * WC+GROUND+TA+SPAWNX. Codigo fica atras dos toggles p/
+ * religar quando o resto fechar (conversor exportar vertices/
+ * spawn fx12 mundo crus e normais de borda do KCL e' o proximo
+ * bloqueio mensuravel). race_host_test t00 padrao: OK,
+ * jogador 125,92s. Build EE de race.c (padrao e DS13+SPHERE+
+ * PRISM): OK sem warnings. */
+/* ---- Fase 14: conversor fx12 cru (trailer FX14) + religacao ----
+ * Conversor exporta apos o GHO1 o trailer FX14 com KCL/KTPS/
+ * KTPJ/CPOI crus fx12 mundo byte a byte da ROM (posicoes,
+ * normais, prismas originais length/pos/dir/edge_a/b/c/attr,
+ * spawn/respawn/checkpoints crus); loader com fallback total
+ * p/ asset antigo e mapeamento tri->prisma na ordem/criterio
+ * do conversor (raw_v fx12 mundo; mapeamento edge a/b/c e
+ * third_offset==length conferidos numericamente: erro de
+ * normal <0,001). Toggles DS14_PRISMRAW/GROUNDRAW/SPAWNRAW
+ * (padrao 0) fazem a base DS13 consumir o cru em vez do <<4.
+ * Medicoes 32 ghosts assets-fase14 (baseline fase 13 intacto
+ * com toggles desligados e com asset antigo: dist=55995
+ * cp=1844 drifts=672 boosts=423):
+ *   SUB+SPAWNRAW            dist=56304 cp=1723 boosts=429
+ *   SUB+WC+SPAWNRAW         dist=56335 cp=1724 boosts=430
+ *   SUB+WC+G+GROUNDRAW+SPAWNRAW dist=56862 cp=1715 boosts=435
+ *     offroad 53849->47324 (chao cru acerta superficie)
+ *   SPHERE+PRISM (reconstruido) dist=23936 cp=1599 air=41601
+ *   SPHERE+PRISM+PRISMRAW   dist=24255 cp=1618 air=34383
+ *     (prisma cru melhora cp +19 e air -7218: dado certo)
+ *   FULLRAW (DS12+DS13+DS14+esfera) dist=29121 cp=1598
+ *   FULLRAW+RESPAWN         dist=25887 cp=1629 resp=120
+ * DECISAO (regra cp/boosts + jogador): nenhum toggle DS14/
+ * DS13 liga por padrao -- cp segue abaixo do baseline em
+ * todas as combinacoes; o bloqueio de DADO fechou (fx12 cru
+ * no asset), o restante e' divergencia de estado (tilt/
+ * forward float, ordem goal/drift, MapObj) que as
+ * compensacoes atuais mascaram. Codigo/dado ficam religaveis.
+ */
+/* ---- Fase 15 frente A: divergencia de estado (assets-fase14) ----
+ * Baseline: 0/32 dist=55995 cp=1844 drifts=672 boosts=423
+ * coll=439 resp=90 offroad=53849 air=20344. Um de cada vez:
+ * ablacoe do ligado (TILT/HITFACTOR/ORDER/BOOSTROT/DRIFTSTART/
+ * TURNEDVEL/HITQUEUE/SPAWN/SLOPE/KEEP_BIT4) e singles DS12/13/14
+ * (PARAMS/HEADING/SURFACE/VERTICAL/RESPAWN/TURNANGLE/SUBPIXEL/
+ * esfera/prisma cru/BOOSTDEC/DRIFTEND) reproduzem as fases
+ * 11-14: todos cp<=1844. Novos toggles DS15_* (padrao 0):
+ * QUATBLEND cp1791, WALLUP 1821, HOPEASE 1769, GOALZERO 1799,
+ * DRIFTRATE_ORDER 1719, HITF_EVERY 1597, RESPAWN_SLOT 1746,
+ * ACCELCURVE 1782, LANDING_OLD 1802, EASED_AIR 1748,
+ * HOPDIR0_NOYAW 1715, TURNANGLE_RESET 1733, START/MUSH_NOITEM
+ * 1782/1817, RATIO_SPEED 1754, LIMIT_NOGF 1788, VELSCALE_OFF
+ * 1802, SUBSTEP 6/25 1754/1773, SNAP_HI 1747, GRAV_FRAC 1792,
+ * SPAWN_YAWRAW 1844 (identico), SPAWN_POSRAW 1844 dist+57,
+ * HITVEL_Q1 1833, WALL_PASSES 1/3 1813/1844, TAP_GT10 1802,
+ * CHARGE_AIR 1836, CONTACT_HEADING_OFF 1759, BOUNCE_OFF 1803,
+ * GHOST_OFF 178/180 1754/1734, EASED_NORM 1763, SURF_EXACT
+ * 1819, HOP_VEL_SET 1597, PANEL_KIND 1844 resp221,
+ * PANEL_COLLISION 1844, SLOPE_ALWAYS 1810, GHOST_TILT_SWAP
+ * 1830. Painel: PANEL_ENTER (refresh so <30f) cp1855 e
+ * PANEL_FRAMES=40 cp1865 (+slope 1873) melhoram cp mas
+ * contradizem o boost 60f da decompilacao (RefreshKartSurface):
+ * ficam atras de toggle como compensacao medida, nao padrao.
+ * LIGADO: DS11_SLOPE=1 c/ DS15_SLOPE_THR=0 (slope no coast sem
+ * limiar 0xcd): dist=56211 cp=1852 drifts=674 boosts=423
+ * coll=437 resp=91 offroad=53792 air=20443. Jogador autopilot
+ * t00 identico (125,92s, volta 4, posicao 1); bots aceleram
+ * quase sempre (slope so no coast). Resto atras de toggles.
+ */
+/* ---- Fase 16 frente C/D: ghost + todas as pistas (assets-fase15)
+ * Baseline fase 15 confirmado: 0/32 dist=56211 cp=1852 drifts=674
+ * boosts=423 coll=437 resp=91 offroad=53792 air=20443.
+ * Hipoteses DS16_* uma de cada vez (cp): JUMP_CLEAR 1852,
+ * VERT_RESET_KIND19 1864, BOOST_FLOOR 1852 (identico),
+ * PANEL_NO_SPEEDFLOOR 1851, BOOST_TIMER_MAX 1848, PANEL_TIMER60
+ * 1852 (identico), AIRDRIFT_GOAL0 1786, GOAL_VEL0/LOWSPEED/
+ * GHOST_PREV/TAP_GROUND/TURN_RATES_RAW identicos, CONTACT_SIDE
+ * 1780, HEADING_THR8 1854, TURN_EASE_ROUND 1698,
+ * LANDING_SLOWDOWN 1852, SURF_CHAR_ROUND 1851, HOP_STEER_FRAMES
+ * 10/12/13/14/16 = 1819/1801/1774/1794/1764, +HOP_EASE 1762,
+ * HOP_EASE so 1755. Combos: VERT+HEADING 1864, VERT+JUMP 1864,
+ * VERT+NOSPEEDFLOOR 1864, VERT+TIMERMAX 1860, VERT+LANDING 1864.
+ * Frente D (prioridade, 9 pistas sem volta em 150s): causas em
+ * race.c -- (1) EPOI sem EPAT: segmentos de rotas alternativas,
+ * i+1 cego mandava bot p/ rota paralela; build_epoi_next constroi
+ * rota do e0 sem revisitar (juncao salto XZ>55 = candidato a
+ * frente, score dist*(1,6-dot)+0,3*salto-indice, canhao dy>30
+ * mantem i+1 salvo perto do spawn). (2) CPOI com ramo apos rota
+ * principal: fwd_link==0 volta p/ cp0 (t05/t14/t27). (3) kind15
+ * boca do canhao e' tri vertical surface 0: fora da lista de
+ * parede ninguem disparava (t06 cp2); entra na lista e contato
+ * liga cannon. (4) voo de canhao >150f estourava air_frames e
+ * pouso virava respawn: zera air_frames no fim do voo. (5) bot
+ * encostado mantem speed 0,31 e recuperacao por speed nunca
+ * disparava: anti-trava por deslocamento (2,5s sem andar 3 unid.
+ * recoloca no proximo EPOI). (6) avanco de EPOI por plano so
+ * perto da rota (lateral<raio+8), senao indice saltava meia rota.
+ * Resultado: 9 pistas botslap2=7/7 em 150s; ghost cp 1852->1870
+ * (dist=56188 boosts=395 coll=448 resp=50 air=14471) so com as
+ * correcoes de pista. Sobre isso VERT 1882, HEADING 1874,
+ * VERT+HEADING 1884 (dist=55719 boosts=392 coll=443 resp=57):
+ * LIGADOS os dois. Jogador t00 identico com/sem (138,32s no
+ * race_host_test atual, volta 4). RACE_MAX_EPOI 256->384 (c02
+ * EPOI=374; epoi/epoi_values malloc, map_pts usa a macro).
+ * Resta: 0/32 terminam; t09 min_y -2,8 (queda breve, respawn
+ * mais cedo cp1815 rejeitado); t24 alguns bots ainda caem no
+ * spawn (volta conta, mas grid/grid-ground a investigar). */
+/* ---- Fase 16 frente E: links EPAT reais (material do Claude) --
+ * Conversor exporta o EPAT cru no trailer EPA1 (apos o FX14) e o
+ * loader monta epoi_next/alt/cnt/prev como o
+ * BuildCourseMapRaceRouteLinks do original: dentro da rota i+1,
+ * no fim o 1o ponto de cada rota seguinte (next_routes). Bot no
+ * fim de rota com >1 seguinte sorteia uniforme entre elas com o
+ * ai_rng, como o AdvancePointLinkCursor original
+ * (RANDOM_BELOW(mNextCount); excecao do original: sob efeito
+ * Killer forca o indice 0 -- aqui bot nao tem estado Killer, fica
+ * o sorteio). Lookahead (pn) usa a 1a opcao. Asset sem EPA1 ou
+ * EPAT invalido (soma != n_epoi, cobertura != 1x, link fora):
+ * fallback total p/ a heuristica da frente C, sem tocar o ai_rng
+ * (numeros fase15 identicos). RACE_MAX_EPOI 384->512. */
+/* ---- Fase 16 frente F: Claude rodada 1 + quedas/arena --------
+ * Incorporado dele: race_ai_input (expoe bot_input) + autopilot
+ * do tracks_host_test com a IA real + MKDS_TRACE + botlap min..max.
+ * Adaptado p/ nao mascarar: kart 0 nao teleporta na recuperacao
+ * (anti-trava/F6_REC_RESPAWN viram re de 40f, bot_stuck_recover);
+ * gate nosso mantido (bots >100 unid., botslap2, only=), rejeitado
+ * o dele (bots_moved por deslocamento >20, sem botslap2/dist).
+ * Resultado assets-fase15 150s: 36/38 -> 37/38, extras 6/14 ->
+ * 14/14; jogador lap>=2 12/32 -> 29/32 (fim 2 -> 9), teleportes
+ * de teste 47 -> 0 (tele= agora e' drop de respawn: 5 fora t20).
+ * Quedas: t05 (-124,110) refutado como trava -- bots caem na agua
+ * kind11, respawn cp37/38 e fecham lap3; jogador-IA idem (tele=2).
+ * t09 min_y=-2,8 era so o autopilot velho fora da rota (bots
+ * min 4,9); t15 min_y=20,0 = bots caem da rota baixa lap2 e o
+ * respawn dispara a ground_y-8. Gate min_y<spawn-40 era errado
+ * p/ pista com geometria 30-40 abaixo do spawn: agora falha so
+ * atravessar o mundo (min_y < bounds_min_y-12 ou >300f seguidos
+ * abaixo da geometria). Rejeitado apos medir: reancorar epoi_idx
+ * no EPOI mais perto apos respawn (ramo errado: t13/t24 travam).
+ * Falha restante t20 (Donut Plains 1): deck da ponte ausente no
+ * KCL do asset (x[-17,20] z[-89,-78] so agua kind11 y5,31; EPOI
+ * passa no meio) -- jogador-IA e bots caem/respawnam em loop
+ * cp5, botslap2=1/7. Antes passava mascarado por teleporte de
+ * teste + anti-trava dos bots. Correcao e' do conversor/KCL.
+ * Arena: rubber-band sem CPOI colapsava ai_limit p/ ~90 (gap =
+ * -posicao); sem CPOI limite = teto base+adicao. IA de arena
+ * persegue caixa (sem item) / oponente (com item) em vez de
+ * circulo cego: b02/b03 bots dist 122-180 -> 955-1291 em 60 s.
+ * Ghost identico (cp=1884), race_host_test identico. */
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#include "race.h"
+/* Fase 14: base DS13 consumindo o trailer FX14 (fx12 mundo cru
+ * da ROM, sem o <<4 do asset modelo). PRISMRAW = prisma da
+ * esfera com pos/normais de borda/third_offset originais do
+ * KCL; GROUNDRAW = query de chao com vertices crus; SPAWNRAW =
+ * spawn pos_x do KTPS cru. Padroes por medicao (log no topo). */
+#ifndef DS14_PRISMRAW
+#define DS14_PRISMRAW 0
+#endif
+#ifndef DS14_GROUNDRAW
+#define DS14_GROUNDRAW 0
+#endif
+#ifndef DS14_SPAWNRAW
+#define DS14_SPAWNRAW 0
+#endif
+/* Fase 15 frente A: divergencia de estado (log no topo).
+ * Toggles de experimento, padrao por medicao nos 32 ghosts:
+ * QUATBLEND = AdvanceKartQuaternionBlendFactor tambem no caminho
+ * antigo (sem esfera o fator ficava 491 e 246 apos voo);
+ * WALLUP = centro da esfera de parede com up do tilt (row1) em
+ * vez da normal do chao; HOPEASE = ease do turn rate no hop;
+ * GOALZERO = turn goal zera todo frame (caminho nao-DS12);
+ * DRIFTRATE_ORDER = decay do drift rate antes do goal;
+ * HITF_EVERY = hitFactor em todo frame de contato (caminho
+ * antigo); RESPAWN_SLOT = respawn antigo cai no slot KTPJ do
+ * checkpoint sem espera; ACCELCURVE = curva de aceleracao na
+ * formula DS12 em unidades modelo. */
+#ifndef DS15_QUATBLEND
+#define DS15_QUATBLEND 0
+#endif
+#ifndef DS15_WALLUP
+#define DS15_WALLUP 0
+#endif
+#ifndef DS15_HOPEASE
+#define DS15_HOPEASE 0
+#endif
+#ifndef DS15_GOALZERO
+#define DS15_GOALZERO 0
+#endif
+#ifndef DS15_DRIFTRATE_ORDER
+#define DS15_DRIFTRATE_ORDER 0
+#endif
+#ifndef DS15_HITF_EVERY
+#define DS15_HITF_EVERY 0
+#endif
+#ifndef DS15_RESPAWN_SLOT
+#define DS15_RESPAWN_SLOT 0
+#endif
+#ifndef DS15_ACCELCURVE
+#define DS15_ACCELCURVE 0
+#endif
+/* lote 2: LANDING_OLD bounce de pouso no caminho antigo;
+ * EASED_AIR ease do eased_fwd tambem no ar; HOPDIR0_NOYAW sem
+ * giro de hop sem direcao; TURNANGLE_RESET turnAngle inicial =
+ * diff do hop (sem somar); STARTBOOST_NOITEM/MUSH_NOITEM boost
+ * de largada/cogumelo como mini (limite c/ superficie);
+ * RATIO_SPEED ratio = speed/limite; LIMIT_NOGF limite sem
+ * groundFactor (ablacao); VELSCALE_OFF sem velocityScale do ar;
+ * SUBSTEP_X100 passo maximo de integracao XZ (x100 unid.);
+ * SNAP_HI snap de chao ate +0,6; GRAV_FRAC gravidade fx12
+ * mundo acumulada em vert_x (so gravidade/hop/reset). */
+#ifndef DS15_LANDING_OLD
+#define DS15_LANDING_OLD 0
+#endif
+#ifndef DS15_EASED_AIR
+#define DS15_EASED_AIR 0
+#endif
+#ifndef DS15_HOPDIR0_NOYAW
+#define DS15_HOPDIR0_NOYAW 0
+#endif
+#ifndef DS15_TURNANGLE_RESET
+#define DS15_TURNANGLE_RESET 0
+#endif
+#ifndef DS15_STARTBOOST_NOITEM
+#define DS15_STARTBOOST_NOITEM 0
+#endif
+#ifndef DS15_MUSH_NOITEM
+#define DS15_MUSH_NOITEM 0
+#endif
+#ifndef DS15_RATIO_SPEED
+#define DS15_RATIO_SPEED 0
+#endif
+#ifndef DS15_LIMIT_NOGF
+#define DS15_LIMIT_NOGF 0
+#endif
+#ifndef DS15_VELSCALE_OFF
+#define DS15_VELSCALE_OFF 0
+#endif
+#ifndef DS15_SUBSTEP_X100
+#define DS15_SUBSTEP_X100 12
+#endif
+#ifndef DS15_SNAP_HI
+#define DS15_SNAP_HI 0
+#endif
+#ifndef DS15_GRAV_FRAC
+#define DS15_GRAV_FRAC 0
+#endif
+/* lote 3: SPAWN_YAWRAW yaw do KTPS cru; SPAWN_POSRAW posicao
+ * modelo do KTPS cru (>>4); HITVEL_Q1 bounce com atraso de 1
+ * frame; WALL_PASSES passadas da esfera de parede; TAP_GT10
+ * carga exige tap_timer>10; CHARGE_AIR carga tambem no ar;
+ * CONTACT_HEADING_OFF/BOUNCE_OFF ablacoe; GHOST_OFF frame das
+ * teclas do ghost (179+frame padrao). */
+#ifndef DS15_SPAWN_YAWRAW
+#define DS15_SPAWN_YAWRAW 0
+#endif
+#ifndef DS15_SPAWN_POSRAW
+#define DS15_SPAWN_POSRAW 0
+#endif
+#ifndef DS15_HITVEL_Q1
+#define DS15_HITVEL_Q1 0
+#endif
+#ifndef DS15_WALL_PASSES
+#define DS15_WALL_PASSES 2
+#endif
+#ifndef DS15_TAP_GT10
+#define DS15_TAP_GT10 0
+#endif
+#ifndef DS15_CHARGE_AIR
+#define DS15_CHARGE_AIR 0
+#endif
+#ifndef DS15_CONTACT_HEADING_OFF
+#define DS15_CONTACT_HEADING_OFF 0
+#endif
+#ifndef DS15_BOUNCE_OFF
+#define DS15_BOUNCE_OFF 0
+#endif
+#ifndef DS15_GHOST_OFF
+#define DS15_GHOST_OFF 179
+#endif
+/* lote 4: SPAWN_POSRAW_ROUND KTPS cru arredondado p/ modelo;
+ * SLOPE_THR limiar do DS11_SLOPE; EASED_NORM normaliza eased;
+ * PANEL_ENTER painel sem refresh continuo; SURF_EXACT
+ * suavizacao mul12r 1228 no motion; HOP_VEL_SET hop fixa
+ * vel[1] em vez de somar. */
+#ifndef DS15_SPAWN_POSRAW_ROUND
+#define DS15_SPAWN_POSRAW_ROUND 0
+#endif
+#ifndef DS15_SLOPE_THR
+#define DS15_SLOPE_THR 0 /* fase 15: sem limiar (cp 1844->1852) */
+#endif
+#ifndef DS15_SLOPE_FACTOR
+#define DS15_SLOPE_FACTOR 26
+#endif
+#ifndef DS15_EASED_NORM
+#define DS15_EASED_NORM 0
+#endif
+#ifndef DS15_PANEL_ENTER
+#define DS15_PANEL_ENTER 0
+#endif
+#ifndef DS15_PANEL_THR
+#define DS15_PANEL_THR 30
+#endif
+#ifndef DS15_PANEL_FRAMES
+#define DS15_PANEL_FRAMES 60
+#endif
+#ifndef DS15_PANEL_NOITEM
+#define DS15_PANEL_NOITEM 0
+#endif
+#ifndef DS15_SURF_EXACT
+#define DS15_SURF_EXACT 0
+#endif
+#ifndef DS15_HOP_VEL_SET
+#define DS15_HOP_VEL_SET 0
+#endif
+/* lote 5: PANEL_KIND painel so kind 7/18/19 (motion);
+ * PANEL_COLLISION painel na colisao (snap de chao, refresh
+ * todo frame, sem o do motion); SLOPE_ALWAYS slope tambem
+ * fora do coast (apos atualizar speed, caminho nao-PARAMS). */
+#ifndef DS15_PANEL_KIND
+#define DS15_PANEL_KIND 0
+#endif
+#ifndef DS15_PANEL_COLLISION
+#define DS15_PANEL_COLLISION 0
+#endif
+#ifndef DS15_SLOPE_ALWAYS
+#define DS15_SLOPE_ALWAYS 0
+#endif
+/* Fase 16 frente C: divergencia de estado, hipoteses novas
+ * (log no topo; todos padrao 0 = baseline fase 15 bit a bit).
+ * JUMP_CLEAR limpa jump_limit no snap de chao (CollideKart-
+ * WithCourse limpa KART_DRIVE_JUMP_PAD em todo ground hit;
+ * caminho antigo nunca limpava). VERT_RESET_KIND19 reset
+ * vertical -0x2b9 so kind19 (ON_BOOST_SURFACE), nao grupo 8.
+ * BOOST_FLOOR piso 0x8800 kind18/19 no motion. PANEL_NO_
+ * SPEEDFLOOR sem speed=2176 instantaneo do kind18.
+ * BOOST_TIMER_MAX StartKartBoost timer=max e mini nao limpa
+ * ITEM_BOOST. PANEL_TIMER60 timer=60 incondicional no painel.
+ * HOP_STEER_FRAMES (0=off) hop-steer so N frames, depois giro
+ * de ar; HOP_EASE ease p/ goal 0 durante o hop-steer.
+ * AIRDRIFT_GOAL0/GOAL_VEL0 goal 0 nesses casos (ResetKartTurn-
+ * AndRadius). LOWSPEED goal 0 + turnAngle avanca no giro
+ * parado. CONTACT_SIDE deflexao de heading no contato lateral.
+ * HEADING_THR8 limiar 0x14 unid. TURN_EASE_ROUND ease
+ * arredondado. LANDING_SLOWDOWN freio de pouso (air>20).
+ * GHOST_PREV bordas do ghost desde a contagem. TAP_GROUND
+ * timer de carga so driftando no chao. TURN_RATES_RAW taxas
+ * de giro do KPX cru convertidas. SURF_CHAR_ROUND fator do
+ * personagem arredondado. */
+#ifndef DS16_JUMP_CLEAR
+#define DS16_JUMP_CLEAR 0
+#endif
+#ifndef DS16_VERT_RESET_KIND19
+#define DS16_VERT_RESET_KIND19 1 /* ligado: cp 1870->1882 */
+#endif
+#ifndef DS16_BOOST_FLOOR
+#define DS16_BOOST_FLOOR 0
+#endif
+#ifndef DS16_PANEL_NO_SPEEDFLOOR
+#define DS16_PANEL_NO_SPEEDFLOOR 0
+#endif
+#ifndef DS16_BOOST_TIMER_MAX
+#define DS16_BOOST_TIMER_MAX 0
+#endif
+#ifndef DS16_PANEL_TIMER60
+#define DS16_PANEL_TIMER60 0
+#endif
+#ifndef DS16_HOP_STEER_FRAMES
+#define DS16_HOP_STEER_FRAMES 0
+#endif
+#ifndef DS16_HOP_EASE
+#define DS16_HOP_EASE 0
+#endif
+#ifndef DS16_AIRDRIFT_GOAL0
+#define DS16_AIRDRIFT_GOAL0 0
+#endif
+#ifndef DS16_GOAL_VEL0
+#define DS16_GOAL_VEL0 0
+#endif
+#ifndef DS16_LOWSPEED
+#define DS16_LOWSPEED 0
+#endif
+#ifndef DS16_CONTACT_SIDE
+#define DS16_CONTACT_SIDE 0
+#endif
+#ifndef DS16_HEADING_THR8
+#define DS16_HEADING_THR8 1 /* ligado: cp 1870->1874; juntos 1884 */
+#endif
+#ifndef DS16_TURN_EASE_ROUND
+#define DS16_TURN_EASE_ROUND 0
+#endif
+#ifndef DS16_LANDING_SLOWDOWN
+#define DS16_LANDING_SLOWDOWN 0
+#endif
+#ifndef DS16_GHOST_PREV
+#define DS16_GHOST_PREV 0
+#endif
+#ifndef DS16_TAP_GROUND
+#define DS16_TAP_GROUND 0
+#endif
+#ifndef DS16_TURN_RATES_RAW
+#define DS16_TURN_RATES_RAW 0
+#endif
+#ifndef DS16_SURF_CHAR_ROUND
+#define DS16_SURF_CHAR_ROUND 0
+#endif
+
+/* registros do trailer GHO1 sao memcpy direto do arquivo */
+_Static_assert(sizeof(KartParamsX) == 44, "KPX");
+_Static_assert(sizeof(RaceCheckpointX) == 20, "CPOIX");
+_Static_assert(sizeof(RaceKtpjX) == 16, "KTPJX");
+_Static_assert(sizeof(RacePlacement) == 28, "KTPC");
+_Static_assert(sizeof(RaceObjX) == 40, "OBJIX");
+_Static_assert(sizeof(RacePathGroup) == 4, "PATH");
+_Static_assert(sizeof(RacePoit) == 20, "POIT");
+_Static_assert(sizeof(RaceKclPosX) == 12, "KCLPOS");
+_Static_assert(sizeof(RaceKclNrmX) == 6, "KCLNRM");
+_Static_assert(sizeof(RaceKclPrismX) == 16, "KCLPRI");
+_Static_assert(sizeof(RaceKtpRaw) == 24, "KTPSX/KTPJR");
+_Static_assert(sizeof(RaceCpoiRaw) == 16, "CPOIR");
+_Static_assert(sizeof(KartParams) == 152, "KartParam");
+
+static fx32 fx_mul(fx32 a, fx32 b) { return (fx32)(((s64)a * b) >> 12); }
+static fx32 fx_div(fx32 a, fx32 b) { return b ? (fx32)(((s64)a << 12) / b) : 0; }
+static fx32 fx_abs(fx32 a) { return a < 0 ? -a : a; }
+static fx32 fx_clamp(fx32 v, fx32 lo, fx32 hi)
+{ return v < lo ? lo : (v > hi ? hi : v); }
+
+/* sin/cos fx32 por tabela (1024 entradas, gerada 1x com libm). */
+static fx32 sin_tab[1024];
+static int sin_ready = 0;
+static void sin_init(void)
+{
+    if (sin_ready) return;
+    for (int i = 0; i < 1024; i++)
+        sin_tab[i] = FX(sinf((float)i * 6.2831853f / 1024.0f));
+    sin_ready = 1;
+}
+static fx32 fx_sin(fx32 rad)
+{
+    sin_init();
+    /* interpolacao linear: sem ela a direcao quantizava em
+     * passos de 0,006 rad (erro de trajetoria do ghost) */
+    s64 pos = ((s64)rad * 1024 * 256) / 25736;
+    s64 idx = pos >> 8;
+    int frac = (int)(pos & 255);
+    idx %= 1024; if (idx < 0) idx += 1024;
+    fx32 a = sin_tab[idx], b = sin_tab[(idx + 1) & 1023];
+    return a + (fx32)(((s64)(b - a) * frac) >> 8);
+}
+static fx32 fx_cos(fx32 rad) { return fx_sin(rad + 6434); } /* +pi/2 */
+
+/* ---------------- loader race.mk2r ---------------- */
+static u16 rd16(const u8 *p) { u16 v; memcpy(&v, p, 2); return v; }
+static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
+static s32 rds32(const u8 *p) { s32 v; memcpy(&v, p, 4); return v; }
+
+static void grid_build(RaceData *rd);
+
+/* Fase 13: prisma KCL a partir dos vertices exportados.
+ * Normal de borda = cross(aresta, normal do plano) normalizada
+ * (aponta p/ fora quando o winding acompanha a normal; se o
+ * winding for oposto, inverte). Interior: dot(rel, en)<=0 nas
+ * arestas incidentes a v0 e dot(rel, en[2])<=third_offset. */
+static void tri_prism_init(RaceTri *t)
+{
+    float n[3] = { t->normal[0] / 4096.0f, t->normal[1] / 4096.0f,
+                   t->normal[2] / 4096.0f };
+    float v[3][3];
+    for (int k = 0; k < 3; k++)
+        for (int a = 0; a < 3; a++) v[k][a] = FXF(t->v[k * 3 + a]);
+    float e1[3], e2[3], g[3];
+    for (int a = 0; a < 3; a++) {
+        e1[a] = v[1][a] - v[0][a];
+        e2[a] = v[2][a] - v[0][a];
+    }
+    g[0] = e1[1] * e2[2] - e1[2] * e2[1];
+    g[1] = e1[2] * e2[0] - e1[0] * e2[2];
+    g[2] = e1[0] * e2[1] - e1[1] * e2[0];
+    float flip = (g[0] * n[0] + g[1] * n[1] + g[2] * n[2]) < 0.0f
+                 ? -1.0f : 1.0f;
+    static const int edges[3][2] = { {0, 1}, {2, 0}, {1, 2} };
+    for (int e = 0; e < 3; e++) {
+        float ev[3], c[3];
+        for (int a = 0; a < 3; a++)
+            ev[a] = v[edges[e][1]][a] - v[edges[e][0]][a];
+        c[0] = (ev[1] * n[2] - ev[2] * n[1]) * flip;
+        c[1] = (ev[2] * n[0] - ev[0] * n[2]) * flip;
+        c[2] = (ev[0] * n[1] - ev[1] * n[0]) * flip;
+        float l = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        for (int a = 0; a < 3; a++)
+            t->edge_normal[e][a] = l > 0.0001f
+                ? (s16)(c[a] / l * 4096.0f +
+                        (c[a] >= 0 ? 0.5f : -0.5f)) : 0;
+    }
+    s64 off = 0;
+    for (int a = 0; a < 3; a++)
+        off += (s64)((t->v[3 + a] - t->v[a]) << 4) *
+               t->edge_normal[2][a];
+    t->third_offset = (s32)(off >> 12);
+}
+
+/* Fase 16 (todas as pistas): rota dos bots sem EPAT (fallback da
+ * frente E p/ asset antigo; com EPA1 vale build_epoi_next_epat).
+ * Sem o trailer o EPOI chega como segmentos
+ * contiguos de rotas alternativas (ex.: t06 e65-71 e e72-78 sao
+ * duas laterais paralelas; t09 mistura rota de cima e de baixo).
+ * Seguir i+1 cego mandava o bot p/ o inicio da rota paralela:
+ * alvo atras do kart, parede, volta nunca fecha (9 pistas). Aqui:
+ * dentro do segmento (salto <=45) vale i+1; na juncao (salto >45)
+ * liga no ponto geometricamente a frente na direcao de viagem
+ * (score dist x (1,6-dot), dy pesa x2), se bem mais perto que o
+ * salto. Salto com dy>30 e KTPC = voo de canhao (t06 e2->e3):
+ * mantem i+1. Juncao que fechar ciclo sem passar pelo e0 e'
+ * revertida p/ i+1 (t13 e63<->e95, t22 e94<->e103). */
+static float epoi_dist(const RaceData *rd, int i, int j)
+{
+    float dx = FXF(rd->epoi[j].pos[0] - rd->epoi[i].pos[0]);
+    float dy = FXF(rd->epoi[j].pos[1] - rd->epoi[i].pos[1]);
+    float dz = FXF(rd->epoi[j].pos[2] - rd->epoi[i].pos[2]);
+    return sqrtf(dx * dx + dz * dz) + (dy < 0 ? -dy : dy) * 2.0f;
+}
+/* Fase 16 frente E: links reais do EPAT (trailer EPA1), como o
+ * BuildCourseMapRaceRouteLinks da decompilacao: ponto interno da
+ * rota liga i+1; ultimo ponto liga o 1o ponto de cada rota de
+ * next_routes (255 = nenhuma, duplicata conta 1x como no original,
+ * cuja recursao retorna se o previous ja esta registrado).
+ * epoi_prev = 1a opcao anterior (i-1 na rota; 1o ponto: ultimo da
+ * 1a rota de prev_routes). Rota sem next/prev valido (nao existe
+ * na ROM europeia) cai p/ (i+1)%n / (i+n-1)%n naquele ponto.
+ * EPAT invalido (rota vazia/fora, link >= count, cobertura de
+ * EPOI != exatamente 1x) = retorna 0 sem deixar nada alocado e o
+ * chamador usa a heuristica da frente C. */
+static int build_epoi_next_epat(RaceData *rd)
+{
+    int n = rd->epoi_count, nr = rd->epat_count;
+    if (!rd->epat || nr <= 0 || n <= 0) return 0;
+    char *cover = calloc(n, 1);
+    if (!cover) return 0;
+    for (int r = 0; r < nr; r++) {
+        const RaceEpat *rt = &rd->epat[r];
+        if (rt->entry_count == 0 ||
+            (int)rt->first_entry + rt->entry_count > n) {
+            free(cover); return 0;
+        }
+        for (int s = 0; s < 3; s++) {
+            if (rt->next_routes[s] != 255 &&
+                rt->next_routes[s] >= nr) { free(cover); return 0; }
+            if (rt->prev_routes[s] != 255 &&
+                rt->prev_routes[s] >= nr) { free(cover); return 0; }
+        }
+        for (int i = rt->first_entry;
+             i < rt->first_entry + rt->entry_count; i++)
+            cover[i]++;
+    }
+    for (int i = 0; i < n; i++)
+        if (cover[i] != 1) { free(cover); return 0; }
+    free(cover);
+    rd->epoi_next = malloc(sizeof(int) * n);
+    rd->epoi_next_alt = malloc(sizeof(int) * n * 3);
+    rd->epoi_next_cnt = malloc(sizeof(int) * n);
+    rd->epoi_prev = malloc(sizeof(int) * n);
+    if (!rd->epoi_next || !rd->epoi_next_alt ||
+        !rd->epoi_next_cnt || !rd->epoi_prev) {
+        free(rd->epoi_next); free(rd->epoi_next_alt);
+        free(rd->epoi_next_cnt); free(rd->epoi_prev);
+        rd->epoi_next = NULL; rd->epoi_next_alt = NULL;
+        rd->epoi_next_cnt = NULL; rd->epoi_prev = NULL;
+        return 0;
+    }
+    for (int r = 0; r < nr; r++) {
+        const RaceEpat *rt = &rd->epat[r];
+        int first = rt->first_entry;
+        int last = first + rt->entry_count - 1;
+        for (int i = first; i <= last; i++) {
+            int cnt = 0;
+            if (i < last) {
+                rd->epoi_next_alt[i * 3] = i + 1;
+                cnt = 1;
+            } else {
+                for (int s = 0; s < 3; s++) {
+                    int nx = rt->next_routes[s];
+                    if (nx == 255) continue;
+                    int tgt = rd->epat[nx].first_entry;
+                    int dup = 0;
+                    for (int j = 0; j < cnt; j++)
+                        if (rd->epoi_next_alt[i * 3 + j] == tgt)
+                            dup = 1;
+                    if (!dup) rd->epoi_next_alt[i * 3 + cnt++] = tgt;
+                }
+                if (cnt == 0) {
+                    rd->epoi_next_alt[i * 3] = (i + 1) % n;
+                    cnt = 1;
+                }
+            }
+            for (int j = cnt; j < 3; j++)
+                rd->epoi_next_alt[i * 3 + j] = -1;
+            rd->epoi_next_cnt[i] = cnt;
+            rd->epoi_next[i] = rd->epoi_next_alt[i * 3];
+            if (i > first) {
+                rd->epoi_prev[i] = i - 1;
+            } else {
+                int pv = -1;
+                for (int s = 0; s < 3 && pv < 0; s++)
+                    if (rt->prev_routes[s] != 255)
+                        pv = rt->prev_routes[s];
+                rd->epoi_prev[i] = pv >= 0
+                    ? rd->epat[pv].first_entry +
+                      rd->epat[pv].entry_count - 1
+                    : (i + n - 1) % n;
+            }
+        }
+    }
+    return 1;
+}
+static void build_epoi_next(RaceData *rd)
+{
+    int n = rd->epoi_count;
+    rd->epoi_next = NULL;
+    if (n <= 0) return;
+    if (build_epoi_next_epat(rd)) return;
+    rd->epoi_next = malloc(sizeof(int) * n);
+    if (!rd->epoi_next) return;
+    for (int i = 0; i < n; i++)
+        rd->epoi_next[i] = (i + 1) % n;
+    /* Constroi a rota a partir do e0 evitando revisitar ponto:
+     * segmento contiguo segue i+1; juncao (salto >45 ou i+1 ja
+     * visitado) escolhe o candidato a frente nao visitado com
+     * menor score = dist*(1,6-dot) + salto de indice (o salto
+     * penaliza pular p/ segmento alternativo distante no arquivo:
+     * t06 e71 prefere e79, a fusao, a e154, outra rota). Fora da
+     * rota construida fica i+1 (bot nao deveria cair la). */
+    char *visited = calloc(n, 1);
+    if (!visited) return;
+    int cur = 0;
+    for (int step = 0; step < n; step++) {
+        visited[cur] = 1;
+        int nx = (cur + 1) % n;
+        float seg = epoi_dist(rd, cur, nx);
+        float sdx = FXF(rd->epoi[nx].pos[0] - rd->epoi[cur].pos[0]);
+        float sdz = FXF(rd->epoi[nx].pos[2] - rd->epoi[cur].pos[2]);
+        float seg_xz = sqrtf(sdx * sdx + sdz * sdz);
+        float dy = FXF(rd->epoi[nx].pos[1] - rd->epoi[cur].pos[1]);
+        float spx = FXF(rd->epoi[cur].pos[0] - rd->spawn[0]);
+        float spz = FXF(rd->epoi[cur].pos[2] - rd->spawn[2]);
+        int near_spawn = spx * spx + spz * spz < 40.0f * 40.0f;
+        int cannon = (dy > 30.0f || dy < -30.0f) &&
+                     rd->ktpc_count > 0 && !near_spawn;
+        int junction = !cannon &&
+                       (seg_xz > 55.0f || (visited[nx] && nx != 0));
+        if (!junction) {
+            rd->epoi_next[cur] = nx;
+            if (nx == 0) break;
+            cur = nx;
+            continue;
+        }
+        int pv = (cur + n - 1) % n;
+        float dirx = FXF(rd->epoi[cur].pos[0] - rd->epoi[pv].pos[0]);
+        float dirz = FXF(rd->epoi[cur].pos[2] - rd->epoi[pv].pos[2]);
+        float dl = sqrtf(dirx * dirx + dirz * dirz) + 0.001f;
+        dirx /= dl; dirz /= dl;
+        int best = -1; float bs = 1e30f;
+        for (int j = 0; j < n; j++) {
+            if (j == cur || (visited[j] && j != 0)) continue;
+            float dx = FXF(rd->epoi[j].pos[0] - rd->epoi[cur].pos[0]);
+            float dz = FXF(rd->epoi[j].pos[2] - rd->epoi[cur].pos[2]);
+            float l = sqrtf(dx * dx + dz * dz);
+            if (l < 3.0f) continue;
+            float dot = (dx * dirx + dz * dirz) / l;
+            if (dot < 0.2f) continue;
+            int jump = (j - cur + n) % n;
+            float sc = epoi_dist(rd, cur, j) * (1.6f - dot) +
+                       (float)jump * 0.3f;
+            if (sc < bs) { bs = sc; best = j; }
+        }
+        if (best < 0 || (best != 0 && bs >= seg * 0.6f + 60.0f))
+            best = visited[nx] ? 0 : nx;
+        rd->epoi_next[cur] = best;
+        if (best == 0) break;
+        cur = best;
+    }
+    free(visited);
+}
+static int epoi_next_of(const RaceData *rd, int i)
+{
+    if (rd->epoi_next && i >= 0 && i < rd->epoi_count)
+        return rd->epoi_next[i];
+    return rd->epoi_count > 0 ? (i + 1) % rd->epoi_count : 0;
+}
+static int epoi_prev_of(const RaceData *rd, int i)
+{
+    if (rd->epoi_prev && i >= 0 && i < rd->epoi_count)
+        return rd->epoi_prev[i];
+    return rd->epoi_count > 0
+        ? (i + rd->epoi_count - 1) % rd->epoi_count : 0;
+}
+
+int race_data_load(RaceData *rd, const void *bufv, u32 size)
+{
+    const u8 *buf = (const u8 *)bufv;
+    memset(rd, 0, sizeof(*rd));
+    if (!buf || size < 72 || memcmp(buf, "MK2R", 4) != 0) return -1;
+    int ver = rd16(buf + 4);
+    if (ver < 1 || ver > 3) return -2;
+    int n_kcl = (int)rd32(buf + 8), n_epoi = (int)rd32(buf + 12);
+    int n_cpoi = (int)rd32(buf + 16), n_obji = (int)rd32(buf + 20);
+    int n_ktpj = (int)rd32(buf + 24);
+    u32 o_kcl = rd32(buf + 28), o_epoi = rd32(buf + 32);
+    u32 o_cpoi = rd32(buf + 36), o_obji = rd32(buf + 40);
+    u32 o_ktpj = rd32(buf + 44);
+    if (n_kcl <= 0 || n_kcl > RACE_MAX_KCL || n_epoi < 0 ||
+        n_epoi > RACE_MAX_EPOI || n_cpoi < 0 || n_cpoi > RACE_MAX_CPOI ||
+        n_obji > RACE_MAX_OBJI || n_ktpj > RACE_MAX_KTPJ) return -3;
+    if (o_kcl + (u32)n_kcl * 48 > size || o_epoi + (u32)n_epoi * 16 > size ||
+        o_cpoi + (u32)n_cpoi * 16 > size || o_obji + (u32)n_obji * 24 > size ||
+        o_ktpj + (u32)n_ktpj * 16 > size) return -4;
+    rd->tris = malloc(sizeof(RaceTri) * n_kcl);
+    rd->epoi = malloc(sizeof(RacePoint) * (n_epoi ? n_epoi : 1));
+    rd->cpoi = malloc(sizeof(RaceCheckpoint) * (n_cpoi ? n_cpoi : 1));
+    rd->obji = malloc(sizeof(RaceObj) * (n_obji ? n_obji : 1));
+    rd->ktpj = malloc(sizeof(RacePoint) * (n_ktpj ? n_ktpj : 1));
+    if (!rd->tris || !rd->epoi || !rd->cpoi || !rd->obji || !rd->ktpj)
+        return -5;
+    for (int i = 0; i < 3; i++) {
+        rd->spawn[i] = rds32(buf + 48 + 4 * i);
+        rd->bounds_min[i] = 0x7fffffff; rd->bounds_max[i] = -0x7fffffff;
+    }
+    rd->spawn_yaw_deg = rds32(buf + 60);
+    for (int i = 0; i < n_kcl; i++) {
+        const u8 *t = buf + o_kcl + i * 48;
+        RaceTri *o = &rd->tris[i];
+        for (int j = 0; j < 9; j++) o->v[j] = rds32(t + 4 * j);
+        for (int j = 0; j < 3; j++) {
+            s16 nv; memcpy(&nv, t + 36 + 2 * j, 2); o->normal[j] = nv;
+        }
+        o->attr = rd16(t + 42); o->surface = t[44];
+        o->prism_idx = -1;
+        o->group = (ver >= 2) ? t[45] : (o->surface == 1 ? 3 : 0);
+        /* parede de verdade = kinds 8/9/14/16/21 (COURSE_HIT_WALL
+         * 0x214300 da decompilacao). O conversor marcava qualquer
+         * tri inclinado (normal.y<=0,7) como parede: curva com
+         * banking/offroad inclinado virava parede e sumia do chao. */
+        {
+            int kind = (o->attr >> 8) & 0x1f;
+            if (kind == 8 || kind == 9 || kind == 14 || kind == 16 ||
+                kind == 21)
+                o->surface = 2;
+            else if (o->surface == 2)
+                o->surface = (o->group >= 2 && o->group <= 7) ? 1 : 0;
+        }
+        o->minx = o->maxx = o->v[0]; o->minz = o->maxz = o->v[2];
+        for (int k = 1; k < 3; k++) {
+            if (o->v[k*3] < o->minx) o->minx = o->v[k*3];
+            if (o->v[k*3] > o->maxx) o->maxx = o->v[k*3];
+            if (o->v[k*3+2] < o->minz) o->minz = o->v[k*3+2];
+            if (o->v[k*3+2] > o->maxz) o->maxz = o->v[k*3+2];
+        }
+        tri_prism_init(o);
+        if (o->surface != 2)
+            for (int k = 0; k < 3; k++)
+                for (int a = 0; a < 3; a++) {
+                    fx32 c = o->v[k*3+a];
+                    if (c < rd->bounds_min[a]) rd->bounds_min[a] = c;
+                    if (c > rd->bounds_max[a]) rd->bounds_max[a] = c;
+                }
+    }
+    for (int i = 0; i < n_epoi; i++) {
+        const u8 *t = buf + o_epoi + i * 16;
+        for (int j = 0; j < 3; j++) rd->epoi[i].pos[j] = rds32(t + 4 * j);
+        rd->epoi[i].radius = rds32(t + 12);
+    }
+    for (int i = 0; i < n_cpoi; i++) {
+        const u8 *t = buf + o_cpoi + i * 16;
+        rd->cpoi[i].x1 = rds32(t); rd->cpoi[i].z1 = rds32(t + 4);
+        rd->cpoi[i].x2 = rds32(t + 8); rd->cpoi[i].z2 = rds32(t + 12);
+    }
+    for (int i = 0; i < n_obji; i++) {
+        const u8 *t = buf + o_obji + i * 24;
+        for (int j = 0; j < 3; j++) rd->obji[i].pos[j] = rds32(t + 4 * j);
+        rd->obji[i].scale = rds32(t + 12);
+        rd->obji[i].id = rd16(t + 16); rd->obji[i].pad = 0;
+        rd->obji[i].yaw_deg = rds32(t + 20);
+    }
+    for (int i = 0; i < n_ktpj; i++) {
+        const u8 *t = buf + o_ktpj + i * 16;
+        for (int j = 0; j < 3; j++) rd->ktpj[i].pos[j] = rds32(t + 4 * j);
+        rd->ktpj[i].radius = rds32(t + 12); /* yaw_deg do respawn */
+    }
+    rd->char_surf_factor = FX_ONE;
+    if (ver >= 2 && size >= 96) {
+        int n_kp = (int)rd32(buf + 64), n_ipoi = (int)rd32(buf + 72);
+        int n_char = (int)rd32(buf + 80);
+        u32 o_kp = rd32(buf + 68), o_ipoi = rd32(buf + 76);
+        u32 o_char = rd32(buf + 84);
+        if (n_kp > 0 && n_kp <= 64 && o_kp + (u32)n_kp * 152 <= size) {
+            rd->params = malloc(sizeof(KartParams) * n_kp);
+            if (rd->params) {
+                memcpy(rd->params, buf + o_kp, sizeof(KartParams) * n_kp);
+                rd->param_count = n_kp;
+            }
+        }
+        if (n_ipoi > 0 && n_ipoi <= RACE_MAX_IPOI &&
+            o_ipoi + (u32)n_ipoi * 16 <= size) {
+            rd->ipoi = malloc(sizeof(RacePoint) * n_ipoi);
+            if (rd->ipoi) {
+                for (int i = 0; i < n_ipoi; i++) {
+                    const u8 *t = buf + o_ipoi + i * 16;
+                    for (int j = 0; j < 3; j++)
+                        rd->ipoi[i].pos[j] = rds32(t + 4 * j);
+                    rd->ipoi[i].radius = FX(1.2f);
+                }
+                rd->ipoi_count = n_ipoi;
+            }
+        }
+        if (n_char > 0 && o_char + 8 <= size)
+            rd->char_surf_factor = rds32(buf + o_char);
+        /* fase 8: todas as linhas (8B cada: surf_factor, weight) */
+        rd->char_count = 0;
+        for (int i = 0; i < n_char && i < 16; i++) {
+            if (o_char + (u32)i * 8 + 4 > size) break;
+            rd->char_surf[i] = rds32(buf + o_char + i * 8);
+            rd->char_count++;
+        }
+    }
+    if (ver >= 3 && size >= 96) {
+        /* secao F6 (fase 6): ofs em 88, course_id em 92.
+         * Layout: u32 n_epoi_values, s16 values[n*4],
+         * ai_params 12x12B, rank_time 3xs32, course_id s32. */
+        u32 o_f6 = rd32(buf + 88);
+        rd->course_id = (int)rds32(buf + 92);
+        if (o_f6 && o_f6 + 4 <= size) {
+            u32 nv = rd32(buf + o_f6);
+            u32 need = 4 + nv * 8 + 12 * 12 + 12 + 4;
+            if (nv <= (u32)RACE_MAX_EPOI && o_f6 + need <= size) {
+                const u8 *p = buf + o_f6 + 4;
+                if (nv) {
+                    rd->epoi_values = malloc(sizeof(s16) * nv * 4);
+                    if (rd->epoi_values)
+                        memcpy(rd->epoi_values, p, sizeof(s16) * nv * 4);
+                }
+                p += nv * 8;
+                memcpy(rd->ai_params, p, sizeof(rd->ai_params));
+                rd->ai_param_count = 12;
+                p += 12 * 12;
+                for (int i = 0; i < 3; i++)
+                    rd->rank_time_frames[i] = (int)rds32(p + 4 * i);
+                rd->course_id = (int)rds32(p + 12);
+                /* trailer FOG1 logo apos a secao F6 (fase 6 etapa A) */
+                u32 fo = o_f6 + need;
+                if (fo + 40 <= size && memcmp(buf + fo, "FOG1", 4) == 0) {
+                    rd->fog_enabled = buf[fo + 4];
+                    rd->fog_mode = buf[fo + 5];
+                    rd->fog_slope = buf[fo + 6];
+                    rd->fog_offset = rds32(buf + fo + 8) / 512;
+                    rd->fog_color_alpha = rd32(buf + fo + 12);
+                }
+                /* trailer GHO1 apos o FOG1 (fase 10 frente D): params
+                 * crus, slot de respawn, KTPC, settings OBJI,
+                 * PATH/POIT. Asset antigo nao tem: campos ficam
+                 * NULL/0 e a fisica usa o caminho anterior. Secao
+                 * com count divergente das secoes base e' ignorada
+                 * (nunca derruba o load). Layout: converter.py. */
+                u32 go = fo + 40;
+                if (go + 64 <= size && memcmp(buf + go, "GHO1", 4) == 0 &&
+                    rd16(buf + go + 4) == 1) {
+                    static const int rec_sz[7] =
+                        {44, 20, 16, 28, 40, 4, 20};
+                    const u8 *sec[7]; int cnt[7]; int ok = 1;
+                    /* fim do GHO1 (p/ localizar o trailer FX14);
+                     * so vale se toda secao couber no arquivo */
+                    u64 gho_end = (u64)go + 64; int gho_loc_ok = 1;
+                    for (int s = 0; s < 7; s++) {
+                        cnt[s] = (int)rd32(buf + go + 8 + s * 8);
+                        u32 so = rd32(buf + go + 12 + s * 8);
+                        sec[s] = buf + go + so;
+                        u64 end = (u64)go + so +
+                                  (u64)(u32)cnt[s] * rec_sz[s];
+                        if (cnt[s] < 0 || cnt[s] > 4096 || end > size)
+                            ok = 0;
+                        if (end > size)
+                            gho_loc_ok = 0;
+                        else if (end > gho_end)
+                            gho_end = end;
+                    }
+                    if (ok) {
+                        if (cnt[0] > 0 && cnt[0] <= 64) {
+                            rd->params_x = malloc(sizeof(KartParamsX) *
+                                                  cnt[0]);
+                            if (rd->params_x) {
+                                memcpy(rd->params_x, sec[0],
+                                       sizeof(KartParamsX) * cnt[0]);
+                                rd->param_x_count = cnt[0];
+                            }
+                        }
+                        if (cnt[1] == n_cpoi && cnt[1] > 0) {
+                            rd->cpoi_x = malloc(sizeof(RaceCheckpointX) *
+                                                cnt[1]);
+                            if (rd->cpoi_x)
+                                memcpy(rd->cpoi_x, sec[1],
+                                       sizeof(RaceCheckpointX) * cnt[1]);
+                        }
+                        if (cnt[2] == n_ktpj && cnt[2] > 0) {
+                            rd->ktpj_x = malloc(sizeof(RaceKtpjX) *
+                                                cnt[2]);
+                            if (rd->ktpj_x)
+                                memcpy(rd->ktpj_x, sec[2],
+                                       sizeof(RaceKtpjX) * cnt[2]);
+                        }
+                        if (cnt[3] > 0 && cnt[3] <= 64) {
+                            rd->ktpc = malloc(sizeof(RacePlacement) *
+                                              cnt[3]);
+                            if (rd->ktpc) {
+                                memcpy(rd->ktpc, sec[3],
+                                       sizeof(RacePlacement) * cnt[3]);
+                                rd->ktpc_count = cnt[3];
+                            }
+                        }
+                        if (cnt[4] == n_obji && cnt[4] > 0) {
+                            rd->obji_x = malloc(sizeof(RaceObjX) *
+                                                cnt[4]);
+                            if (rd->obji_x)
+                                memcpy(rd->obji_x, sec[4],
+                                       sizeof(RaceObjX) * cnt[4]);
+                        }
+                        if (cnt[5] > 0 && cnt[5] <= 256) {
+                            rd->path = malloc(sizeof(RacePathGroup) *
+                                              cnt[5]);
+                            if (rd->path) {
+                                memcpy(rd->path, sec[5],
+                                       sizeof(RacePathGroup) * cnt[5]);
+                                rd->path_count = cnt[5];
+                            }
+                        }
+                        if (cnt[6] > 0 && cnt[6] <= 1024) {
+                            rd->poit = malloc(sizeof(RacePoit) * cnt[6]);
+                            if (rd->poit) {
+                                memcpy(rd->poit, sec[6],
+                                       sizeof(RacePoit) * cnt[6]);
+                                rd->poit_count = cnt[6];
+                            }
+                        }
+                    }
+                    /* trailer FX14 apos o GHO1 (fase 14 frente A):
+                     * KCL/KTPS/KTPJ/CPOI crus fx12 mundo. Asset
+                     * antigo nao tem: campos ficam NULL/0 e a
+                     * fisica usa o caminho anterior. Qualquer
+                     * secao fora dos limites derruba o trailer
+                     * inteiro (nunca o load); secao paralela com
+                     * count divergente e' ignorada sozinha, como
+                     * no GHO1. Layout: converter.py. */
+                    if (gho_loc_ok && gho_end + 56 <= size &&
+                        memcmp(buf + gho_end, "FX14", 4) == 0 &&
+                        rd16(buf + gho_end + 4) == 1 &&
+                        rd16(buf + gho_end + 6) >= 56) {
+                        static const int fx_rec[6] =
+                            {12, 6, 16, 24, 24, 16};
+                        static const int fx_cap[6] =
+                            {4096, 16384, 4096, 16,
+                             RACE_MAX_KTPJ, RACE_MAX_CPOI};
+                        u32 fo14 = (u32)gho_end;
+                        u32 fofs[6]; int fcnt[6]; int fok = 1;
+                        /* fim do FX14 (p/ localizar o EPA1): o
+                         * conversor alinha cada secao a 4B com
+                         * padding zero, inclusive a ultima */
+                        u64 fx14_end = (u64)fo14 + 56;
+                        int fx14_loc_ok = 1;
+                        for (int s = 0; s < 6; s++) {
+                            u32 c = rd32(buf + fo14 + 8 + s * 8);
+                            u32 so = rd32(buf + fo14 + 12 + s * 8);
+                            u64 end = (u64)fo14 + so +
+                                      (u64)c * fx_rec[s];
+                            fcnt[s] = (int)c; fofs[s] = so;
+                            if (c > (u32)fx_cap[s] || so < 56 ||
+                                end > size)
+                                fok = 0;
+                            if (so < 56 || end > size)
+                                fx14_loc_ok = 0;
+                            else {
+                                u64 aend = (end + 3) & ~(u64)3;
+                                if (aend > fx14_end)
+                                    fx14_end = aend;
+                            }
+                        }
+                        if (fok) {
+                            /* trio KCL: tudo ou nada (prisma
+                             * referencia pos/nrm por indice) */
+                            if (fcnt[0] > 0 && fcnt[1] > 0 &&
+                                fcnt[2] > 0) {
+                                rd->kcl_pos_x = malloc(
+                                    sizeof(RaceKclPosX) * fcnt[0]);
+                                rd->kcl_nrm_x = malloc(
+                                    sizeof(RaceKclNrmX) * fcnt[1]);
+                                rd->kcl_prism_x = malloc(
+                                    sizeof(RaceKclPrismX) * fcnt[2]);
+                                if (rd->kcl_pos_x && rd->kcl_nrm_x &&
+                                    rd->kcl_prism_x) {
+                                    memcpy(rd->kcl_pos_x,
+                                           buf + fo14 + fofs[0],
+                                           sizeof(RaceKclPosX) *
+                                           fcnt[0]);
+                                    memcpy(rd->kcl_nrm_x,
+                                           buf + fo14 + fofs[1],
+                                           sizeof(RaceKclNrmX) *
+                                           fcnt[1]);
+                                    memcpy(rd->kcl_prism_x,
+                                           buf + fo14 + fofs[2],
+                                           sizeof(RaceKclPrismX) *
+                                           fcnt[2]);
+                                    rd->kcl_pos_x_count = fcnt[0];
+                                    rd->kcl_nrm_x_count = fcnt[1];
+                                    rd->kcl_prism_x_count = fcnt[2];
+                                } else {
+                                    free(rd->kcl_pos_x);
+                                    free(rd->kcl_nrm_x);
+                                    free(rd->kcl_prism_x);
+                                    rd->kcl_pos_x = NULL;
+                                    rd->kcl_nrm_x = NULL;
+                                    rd->kcl_prism_x = NULL;
+                                }
+                            }
+                            if (fcnt[3] > 0) {
+                                rd->ktps_x = malloc(
+                                    sizeof(RaceKtpRaw) * fcnt[3]);
+                                if (rd->ktps_x) {
+                                    memcpy(rd->ktps_x,
+                                           buf + fo14 + fofs[3],
+                                           sizeof(RaceKtpRaw) *
+                                           fcnt[3]);
+                                    rd->ktps_x_count = fcnt[3];
+                                }
+                            }
+                            if (fcnt[4] == n_ktpj && fcnt[4] > 0) {
+                                rd->ktpj_r = malloc(
+                                    sizeof(RaceKtpRaw) * fcnt[4]);
+                                if (rd->ktpj_r) {
+                                    memcpy(rd->ktpj_r,
+                                           buf + fo14 + fofs[4],
+                                           sizeof(RaceKtpRaw) *
+                                           fcnt[4]);
+                                    rd->ktpj_r_count = fcnt[4];
+                                }
+                            }
+                            if (fcnt[5] == n_cpoi && fcnt[5] > 0) {
+                                rd->cpoi_r = malloc(
+                                    sizeof(RaceCpoiRaw) * fcnt[5]);
+                                if (rd->cpoi_r) {
+                                    memcpy(rd->cpoi_r,
+                                           buf + fo14 + fofs[5],
+                                           sizeof(RaceCpoiRaw) *
+                                           fcnt[5]);
+                                    rd->cpoi_r_count = fcnt[5];
+                                }
+                            }
+                        }
+                        /* trailer EPA1 apos o FX14 (fase 16
+                         * frente E): EPAT cru 12B/rota. Asset
+                         * antigo nao tem: epat fica NULL e
+                         * build_epoi_next usa a heuristica da
+                         * frente C. Trailer fora dos limites ou
+                         * count absurdo e' ignorado (nunca
+                         * derruba o load); a validacao do
+                         * conteudo (soma/cobertura/links) e' do
+                         * build_epoi_next_epat. Layout:
+                         * converter.py. */
+                        if (fx14_loc_ok && fx14_end + 16 <= size &&
+                            memcmp(buf + fx14_end, "EPA1", 4) == 0 &&
+                            rd16(buf + fx14_end + 4) == 1 &&
+                            rd16(buf + fx14_end + 6) >= 16) {
+                            u32 ec = rd32(buf + fx14_end + 8);
+                            u32 eo = rd32(buf + fx14_end + 12);
+                            if (ec > 0 && ec <= 512 && eo >= 16 &&
+                                fx14_end + eo + (u64)ec * 12 <= size) {
+                                rd->epat = malloc(sizeof(RaceEpat) *
+                                                  ec);
+                                if (rd->epat) {
+                                    memcpy(rd->epat,
+                                           buf + fx14_end + eo,
+                                           sizeof(RaceEpat) * ec);
+                                    rd->epat_count = (int)ec;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /* Fase 14: casa tris[] com os prismas crus do FX14 na mesma
+     * ordem/criterio do conversor (indices validos e prisma nao
+     * degenerado) e reconstroi os vertices fx12 mundo. Se a
+     * contagem nao fechar com n_kcl, nenhum tri ganha par. */
+    if (rd->kcl_prism_x && rd->kcl_pos_x && rd->kcl_nrm_x) {
+        int ti = 0;
+        for (int i = 0; i < rd->kcl_prism_x_count; i++) {
+            const RaceKclPrismX *p = &rd->kcl_prism_x[i];
+            if (p->pos_idx >= rd->kcl_pos_x_count ||
+                p->dir_idx >= rd->kcl_nrm_x_count ||
+                p->edge_a >= rd->kcl_nrm_x_count ||
+                p->edge_b >= rd->kcl_nrm_x_count ||
+                p->edge_c >= rd->kcl_nrm_x_count)
+                continue;
+            float d[3], na[3], nb[3], nc[3], v0[3];
+            for (int a = 0; a < 3; a++) {
+                d[a] = rd->kcl_nrm_x[p->dir_idx].n[a] / 4096.0f;
+                na[a] = rd->kcl_nrm_x[p->edge_a].n[a] / 4096.0f;
+                nb[a] = rd->kcl_nrm_x[p->edge_b].n[a] / 4096.0f;
+                nc[a] = rd->kcl_nrm_x[p->edge_c].n[a] / 4096.0f;
+                v0[a] = rd->kcl_pos_x[p->pos_idx].pos[a] / 4096.0f;
+            }
+            float e1[3] = { d[1]*na[2]-d[2]*na[1],
+                            d[2]*na[0]-d[0]*na[2],
+                            d[0]*na[1]-d[1]*na[0] };
+            float e2[3] = { d[1]*nb[2]-d[2]*nb[1],
+                            d[2]*nb[0]-d[0]*nb[2],
+                            d[0]*nb[1]-d[1]*nb[0] };
+            float d1 = e1[0]*nc[0] + e1[1]*nc[1] + e1[2]*nc[2];
+            float d2 = e2[0]*nc[0] + e2[1]*nc[1] + e2[2]*nc[2];
+            if (d1 > -1e-6f && d1 < 1e-6f) continue;
+            if (d2 > -1e-6f && d2 < 1e-6f) continue;
+            if (ti >= n_kcl) { ti = -1; break; }
+            RaceTri *o = &rd->tris[ti++];
+            float L = p->length / 4096.0f;
+            o->prism_idx = i;
+            for (int a = 0; a < 3; a++) {
+                float v1 = v0[a] + e1[a] * (L / d1);
+                float v2 = v0[a] + e2[a] * (L / d2);
+                o->raw_v[a] = rd->kcl_pos_x[p->pos_idx].pos[a];
+                o->raw_v[3 + a] = (s32)(v1 * 4096.0f +
+                    (v1 >= 0 ? 0.5f : -0.5f));
+                o->raw_v[6 + a] = (s32)(v2 * 4096.0f +
+                    (v2 >= 0 ? 0.5f : -0.5f));
+            }
+        }
+        if (ti != n_kcl)
+            for (int i = 0; i < n_kcl; i++)
+                rd->tris[i].prism_idx = -1;
+    }
+    rd->tri_count = n_kcl; rd->epoi_count = n_epoi;
+    rd->cpoi_count = n_cpoi; rd->obji_count = n_obji;
+    rd->ktpj_count = n_ktpj; rd->valid = 1;
+    /* Fase 15F (causa raiz das caixas "fora do lugar" e das
+     * arvores no meio da pista): caixa de item NAO e' IPOI (rota
+     * de item da IA, fileira unica no centro) nem arvore e' o
+     * OBJI 101. Na decompilacao (gMapObjectKindRows): 101 =
+     * item_box, 201 = group_item_box, 314 = CrossTree1. As
+     * caixas sao os OBJI 101/201 (fileiras de 5 atravessando a
+     * pista na Figure-8); radius guarda a escala do OBJI. */
+    rd->itembox = malloc(sizeof(RacePoint) * (n_obji ? n_obji : 1));
+    rd->itembox_count = 0;
+    if (rd->itembox)
+        for (int i = 0; i < n_obji; i++) {
+            if (rd->obji[i].id != 101 && rd->obji[i].id != 201)
+                continue;
+            RacePoint *b = &rd->itembox[rd->itembox_count++];
+            for (int j = 0; j < 3; j++) b->pos[j] = rd->obji[i].pos[j];
+            b->radius = rd->obji[i].scale > 0 ? rd->obji[i].scale
+                                              : FX_ONE;
+        }
+    build_epoi_next(rd);
+    grid_build(rd);
+    return 0;
+}
+
+/* ---- grade espacial KCL (fase 5) ----
+ * Antes: race_ground varria os 899 tris da Figure-8 por kart/frame
+ * e collide_walls varria 899 x 2 passadas x ~4 subpassos x 8 karts
+ * (~57 mil iteracoes/frame com conversoes fx->float). Agora cada
+ * consulta testa so os tris da celula (16 unid.) + overflow (tris
+ * com bbox gigante). Fisica identica: mesmos testes, menos candidatos. */
+typedef struct {
+    int nx, nz;
+    float minx, minz, cell;
+    int *ground_start, *ground_items; int ground_overflow_n;
+    int *wall_start, *wall_items;     int wall_overflow_n;
+    int *overflow;                    /* ground overflow, depois wall */
+    int *scratch;                     /* candidatos da consulta */
+    int *seen; int seen_gen;          /* dedupe entre celulas vizinhas */
+} KclGrid;
+
+static int grid_build_list(const RaceData *rd, KclGrid *g, int walls,
+                           int **start_out, int **items_out,
+                           int *overflow, int *overflow_n)
+{
+    int ncells = g->nx * g->nz;
+    int *start = calloc(ncells + 1, sizeof(int));
+    if (!start) return -1;
+    *overflow_n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int *cursor = NULL;
+        if (pass == 1) {
+            for (int i = 0; i < ncells; i++) start[i + 1] += start[i];
+            *items_out = malloc((start[ncells] ? start[ncells] : 1) *
+                                sizeof(int));
+            cursor = malloc(ncells * sizeof(int));
+            if (!*items_out || !cursor) { free(cursor); return -1; }
+            memcpy(cursor, start, ncells * sizeof(int));
+        }
+        for (int i = 0; i < rd->tri_count; i++) {
+            const RaceTri *t = &rd->tris[i];
+            /* kind15 = boca do canhao: tri VERTICAL (normal XZ),
+             * surface 0 no asset. Sem entrar na lista de parede
+             * ninguem disparava o canhao (t06: atravessava a boca,
+             * caia e respawnava em loop, cp2 p/ sempre). */
+            int is_wall = t->surface == 2 ||
+                          ((t->attr >> 8) & 0x1f) == 15;
+            if (walls != is_wall) continue;
+            float expand = walls ? 1.0f : 0.0f;
+            int x0 = (int)((FXF(t->minx) - expand - g->minx) / g->cell);
+            int x1 = (int)((FXF(t->maxx) + expand - g->minx) / g->cell);
+            int z0 = (int)((FXF(t->minz) - expand - g->minz) / g->cell);
+            int z1 = (int)((FXF(t->maxz) + expand - g->minz) / g->cell);
+            if (x0 < 0) x0 = 0;
+            if (z0 < 0) z0 = 0;
+            if (x1 >= g->nx) x1 = g->nx - 1;
+            if (z1 >= g->nz) z1 = g->nz - 1;
+            if ((x1 - x0 + 1) * (z1 - z0 + 1) > 64) {
+                if (pass == 0) overflow[(*overflow_n)++] = i;
+                continue;
+            }
+            for (int cz = z0; cz <= z1; cz++)
+                for (int cx = x0; cx <= x1; cx++) {
+                    int cell = cz * g->nx + cx;
+                    if (pass == 0) start[cell + 1]++;
+                    else (*items_out)[cursor[cell]++] = i;
+                }
+        }
+        free(cursor);
+    }
+    *start_out = start;
+    return 0;
+}
+
+static void grid_build(RaceData *rd)
+{
+    KclGrid *g = calloc(1, sizeof(KclGrid));
+    if (!g) return;
+    float minx = 1e30f, maxx = -1e30f, minz = 1e30f, maxz = -1e30f;
+    for (int i = 0; i < rd->tri_count; i++) {
+        const RaceTri *t = &rd->tris[i];
+        if (FXF(t->minx) < minx) minx = FXF(t->minx);
+        if (FXF(t->maxx) > maxx) maxx = FXF(t->maxx);
+        if (FXF(t->minz) < minz) minz = FXF(t->minz);
+        if (FXF(t->maxz) > maxz) maxz = FXF(t->maxz);
+    }
+    g->cell = 16.0f;
+    float ext = maxx - minx > maxz - minz ? maxx - minx : maxz - minz;
+    if (ext / g->cell > 64.0f) g->cell = ext / 64.0f;
+    g->minx = minx; g->minz = minz;
+    g->nx = (int)((maxx - minx) / g->cell) + 1;
+    g->nz = (int)((maxz - minz) / g->cell) + 1;
+    g->overflow = malloc(2 * rd->tri_count * sizeof(int));
+    g->scratch = malloc(rd->tri_count * sizeof(int));
+    g->seen = calloc(rd->tri_count, sizeof(int));
+    if (!g->overflow || !g->scratch || !g->seen) { free(g->overflow); free(g->scratch); free(g->seen);
+                                       free(g); return; }
+    if (grid_build_list(rd, g, 0, &g->ground_start, &g->ground_items,
+                        g->overflow, &g->ground_overflow_n) != 0 ||
+        grid_build_list(rd, g, 1, &g->wall_start, &g->wall_items,
+                        g->overflow + rd->tri_count,
+                        &g->wall_overflow_n) != 0) {
+        free(g->ground_start); free(g->ground_items);
+        free(g->wall_start); free(g->wall_items);
+        free(g->overflow); free(g->scratch); free(g->seen); free(g);
+        return;
+    }
+    rd->grid = g;
+}
+
+/* Coleta candidatos (chao: celula do ponto; parede: 3x3 ao redor).
+ * Sem grade: todos. Retorna ponteiro p/ scratch (ou NULL = varrer
+ * 0..tri_count direto) e count. */
+static const int *grid_candidates(const RaceData *rd, int walls,
+                                  fx32 x, fx32 z, int *count)
+{
+    KclGrid *g = (KclGrid *)rd->grid;
+    if (!g) { *count = rd->tri_count; return NULL; }
+    int cx = (int)((FXF(x) - g->minx) / g->cell);
+    int cz = (int)((FXF(z) - g->minz) / g->cell);
+    int n = 0;
+    int rad = walls ? 1 : 0;
+    if (++g->seen_gen == 0) { memset(g->seen, 0, rd->tri_count * sizeof(int)); g->seen_gen = 1; }
+    /* walls: 0 so chao (celula), 1 so parede (3x3), 2 ambos (3x3,
+     * esfera DS fase 11: chao+parede na mesma query) */
+    for (int list = 0; list < 2; list++) {
+        if (walls == 0 && list == 1) continue;
+        if (walls == 1 && list == 0) continue;
+        const int *start = list ? g->wall_start : g->ground_start;
+        const int *items = list ? g->wall_items : g->ground_items;
+        for (int dz = -rad; dz <= rad; dz++)
+            for (int dx = -rad; dx <= rad; dx++) {
+                int px = cx + dx, pz = cz + dz;
+                if (px < 0 || pz < 0 || px >= g->nx || pz >= g->nz) continue;
+                int cell = pz * g->nx + px;
+                for (int i = start[cell]; i < start[cell + 1]; i++) {
+                    int idx = items[i];
+                    if (g->seen[idx] == g->seen_gen) continue;
+                    g->seen[idx] = g->seen_gen;
+                    g->scratch[n++] = idx;
+                }
+            }
+        const int *ov = list ? g->overflow + rd->tri_count : g->overflow;
+        int ovn = list ? g->wall_overflow_n : g->ground_overflow_n;
+        for (int i = 0; i < ovn; i++) {
+            int idx = ov[i];
+            if (g->seen[idx] == g->seen_gen) continue;
+            g->seen[idx] = g->seen_gen;
+            g->scratch[n++] = idx;
+        }
+    }
+    *count = n;
+    return g->scratch;
+}
+
+void race_data_mirror_x(RaceData *rd)
+{
+    if (!rd || !rd->valid || rd->mirrored) return;
+    for (int i = 0; i < rd->tri_count; i++) {
+        RaceTri *t = &rd->tris[i];
+        for (int k = 0; k < 3; k++) t->v[k * 3] = -t->v[k * 3];
+        /* winding: troca v1/v2 p/ manter orientacao da face */
+        for (int a = 0; a < 3; a++) {
+            fx32 tmp = t->v[3 + a];
+            t->v[3 + a] = t->v[6 + a];
+            t->v[6 + a] = tmp;
+        }
+        t->normal[0] = (s16)-t->normal[0];
+        fx32 mn = -t->maxx, mx = -t->minx;
+        t->minx = mn; t->maxx = mx;
+        for (int k = 0; k < 3; k++) t->raw_v[k * 3] = -t->raw_v[k * 3];
+        for (int a = 0; a < 3; a++) {
+            s32 tmp = t->raw_v[3 + a];
+            t->raw_v[3 + a] = t->raw_v[6 + a];
+            t->raw_v[6 + a] = tmp;
+        }
+        tri_prism_init(t); /* fase 13: prisma acompanha o mirror */
+    }
+    for (int i = 0; i < rd->epoi_count; i++)
+        rd->epoi[i].pos[0] = -rd->epoi[i].pos[0];
+    for (int i = 0; i < rd->cpoi_count; i++) {
+        rd->cpoi[i].x1 = -rd->cpoi[i].x1;
+        rd->cpoi[i].x2 = -rd->cpoi[i].x2;
+        /* ordem dos extremos troca p/ manter o sentido do cruzamento */
+        fx32 tx = rd->cpoi[i].x1, tz = rd->cpoi[i].z1;
+        rd->cpoi[i].x1 = rd->cpoi[i].x2; rd->cpoi[i].z1 = rd->cpoi[i].z2;
+        rd->cpoi[i].x2 = tx; rd->cpoi[i].z2 = tz;
+    }
+    for (int i = 0; i < rd->obji_count; i++) {
+        rd->obji[i].pos[0] = -rd->obji[i].pos[0];
+        rd->obji[i].yaw_deg = -rd->obji[i].yaw_deg;
+    }
+    for (int i = 0; i < rd->ktpj_count; i++) {
+        rd->ktpj[i].pos[0] = -rd->ktpj[i].pos[0];
+        rd->ktpj[i].radius = -rd->ktpj[i].radius; /* yaw_deg */
+    }
+    for (int i = 0; i < rd->ipoi_count; i++)
+        rd->ipoi[i].pos[0] = -rd->ipoi[i].pos[0];
+    for (int i = 0; i < rd->itembox_count; i++)
+        rd->itembox[i].pos[0] = -rd->itembox[i].pos[0];
+    /* trailer GHO1: espelha X (yaw/roll negam, pitch fica) */
+    if (rd->cpoi_x)
+        for (int i = 0; i < rd->cpoi_count; i++)
+            rd->cpoi_x[i].dir_x = -rd->cpoi_x[i].dir_x;
+    if (rd->ktpj_x)
+        for (int i = 0; i < rd->ktpj_count; i++)
+            rd->ktpj_x[i].rot_z_deg = -rd->ktpj_x[i].rot_z_deg;
+    for (int i = 0; i < rd->ktpc_count; i++) {
+        rd->ktpc[i].pos[0] = -rd->ktpc[i].pos[0];
+        rd->ktpc[i].rot_deg[1] = -rd->ktpc[i].rot_deg[1];
+        rd->ktpc[i].rot_deg[2] = -rd->ktpc[i].rot_deg[2];
+    }
+    if (rd->obji_x)
+        for (int i = 0; i < rd->obji_count; i++)
+            rd->obji_x[i].rot_z_deg = -rd->obji_x[i].rot_z_deg;
+    for (int i = 0; i < rd->poit_count; i++)
+        rd->poit[i].pos[0] = -rd->poit[i].pos[0];
+    /* trailer FX14: espelha X dos crus fx12 mundo. Prisma nao
+     * muda (length/indices/attr): com pos/normais espelhados o
+     * prisma espelha junto; a ordem das arestas a/b/c nao importa
+     * p/ o teste de semiplanos. Yaw/roll negam, pitch fica. */
+    for (int i = 0; i < rd->kcl_pos_x_count; i++)
+        rd->kcl_pos_x[i].pos[0] = -rd->kcl_pos_x[i].pos[0];
+    for (int i = 0; i < rd->kcl_nrm_x_count; i++) {
+        int nx = -rd->kcl_nrm_x[i].n[0];
+        rd->kcl_nrm_x[i].n[0] =
+            (s16)(nx > 32767 ? 32767 : nx);
+    }
+    for (int i = 0; i < rd->ktps_x_count; i++) {
+        rd->ktps_x[i].pos[0] = -rd->ktps_x[i].pos[0];
+        rd->ktps_x[i].rot[1] = -rd->ktps_x[i].rot[1];
+        rd->ktps_x[i].rot[2] = -rd->ktps_x[i].rot[2];
+    }
+    for (int i = 0; i < rd->ktpj_r_count; i++) {
+        rd->ktpj_r[i].pos[0] = -rd->ktpj_r[i].pos[0];
+        rd->ktpj_r[i].rot[1] = -rd->ktpj_r[i].rot[1];
+        rd->ktpj_r[i].rot[2] = -rd->ktpj_r[i].rot[2];
+    }
+    for (int i = 0; i < rd->cpoi_r_count; i++) {
+        RaceCpoiRaw *c = &rd->cpoi_r[i];
+        c->x1 = -c->x1; c->x2 = -c->x2;
+        /* ordem dos extremos troca, igual ao cpoi[] */
+        s32 tx = c->x1, tz = c->z1;
+        c->x1 = c->x2; c->z1 = c->z2;
+        c->x2 = tx; c->z2 = tz;
+    }
+    rd->spawn[0] = -rd->spawn[0];
+    rd->spawn_yaw_deg = -rd->spawn_yaw_deg;
+    fx32 bmn = -rd->bounds_max[0], bmx = -rd->bounds_min[0];
+    rd->bounds_min[0] = bmn; rd->bounds_max[0] = bmx;
+    rd->mirrored = 1;
+    /* grade espacial refeita sobre o mundo espelhado */
+    KclGrid *g = (KclGrid *)rd->grid;
+    if (g) {
+        free(g->ground_start); free(g->ground_items);
+        free(g->wall_start); free(g->wall_items);
+        free(g->overflow); free(g->scratch); free(g->seen); free(g);
+        rd->grid = NULL;
+    }
+    grid_build(rd);
+}
+
+void race_data_free(RaceData *rd)
+{
+    if (!rd) return;
+    free(rd->tris); free(rd->epoi); free(rd->epoi_next);
+    free(rd->epoi_next_alt); free(rd->epoi_next_cnt);
+    free(rd->epoi_prev); free(rd->epat);
+    free(rd->cpoi); free(rd->obji);
+    free(rd->ktpj); free(rd->params); free(rd->ipoi);
+    free(rd->itembox);
+    free(rd->epoi_values);
+    free(rd->params_x); free(rd->cpoi_x); free(rd->ktpj_x);
+    free(rd->ktpc); free(rd->obji_x); free(rd->path); free(rd->poit);
+    free(rd->kcl_pos_x); free(rd->kcl_nrm_x); free(rd->kcl_prism_x);
+    free(rd->ktps_x); free(rd->ktpj_r); free(rd->cpoi_r);
+    KclGrid *g = (KclGrid *)rd->grid;
+    if (g) {
+        free(g->ground_start); free(g->ground_items);
+        free(g->wall_start); free(g->wall_items);
+        free(g->overflow); free(g->scratch); free(g->seen); free(g);
+    }
+    memset(rd, 0, sizeof(*rd));
+}
+
+/* Barycentrico XZ: 1 se (x,z) dentro do triangulo; u/v p/ interpolar Y. */
+static int tri_xz(const RaceTri *t, fx32 x, fx32 z, fx32 *u, fx32 *v)
+{
+    fx32 e1x = t->v[3] - t->v[0], e1z = t->v[5] - t->v[2];
+    fx32 e2x = t->v[6] - t->v[0], e2z = t->v[8] - t->v[2];
+    fx32 px = x - t->v[0], pz = z - t->v[2];
+    s64 det = (s64)e1x * e2z - (s64)e2x * e1z;
+    if (det == 0) return 0;
+    s64 uu = ((s64)px * e2z - (s64)e2x * pz) * FX_ONE / det;
+    s64 vv = ((s64)e1x * pz - (s64)px * e1z) * FX_ONE / det;
+    if (uu < -64 || vv < -64 || uu + vv > FX_ONE + 64) return 0;
+    *u = (fx32)uu; *v = (fx32)vv;
+    return 1;
+}
+
+static int last_ground_group = 0;
+static s16 last_ground_normal[3] = {0, 4096, 0};
+static int last_ground_kind = 0, last_ground_variant = 0;
+int race_ground_group(const RaceData *rd, fx32 x, fx32 z, fx32 ymax)
+{
+    fx32 y; int surf;
+    if (!race_ground(rd, x, z, ymax, &y, &surf)) return -1;
+    return last_ground_group;
+}
+
+int race_ground(const RaceData *rd, fx32 x, fx32 z, fx32 ymax,
+                fx32 *y_out, int *surface_out)
+{
+    int found = 0; fx32 best = 0; int best_surf = 0; int best_group = 0;
+    int cand_n; const int *cand = grid_candidates(rd, 0, x, z, &cand_n);
+    for (int ci = 0; ci < cand_n; ci++) {
+        const RaceTri *t = &rd->tris[cand ? cand[ci] : ci];
+        if (t->surface == 2) continue;
+        if (x < t->minx || x > t->maxx || z < t->minz || z > t->maxz)
+            continue;
+        fx32 u, v;
+        if (!tri_xz(t, x, z, &u, &v)) continue;
+        fx32 y = t->v[1] + fx_mul(u, t->v[4] - t->v[1]) +
+                 fx_mul(v, t->v[7] - t->v[1]);
+        if (y > ymax + FX(2.0f)) continue; /* teto/ponte acima: ignora */
+        if (!found || y > best) { found = 1; best = y; best_surf = t->surface; best_group = t->group;
+            last_ground_normal[0] = t->normal[0];
+            last_ground_normal[1] = t->normal[1];
+            last_ground_normal[2] = t->normal[2];
+            last_ground_kind = (t->attr >> 8) & 0x1f;
+            /* fase 10 E1: variant = bits 5..7 do attr (RefreshKartSurface:
+             * ((hitValue & 0xe0) << 11) >> 16); o >>13 antigo lia bits
+             * altos e o jump pad caia sempre no variant 4. Medido nos
+             * 32 ghosts: ver comentario no fim do arquivo. */
+            last_ground_variant = (t->attr >> 5) & 7; }
+    }
+    if (found) { *y_out = best; last_ground_group = best_group;
+                 if (surface_out) *surface_out = best_surf; }
+    return found;
+}
+
+/* Fase 13: idem race_ground mas query (x,z,ymax) e y em fx12
+ * mundo (vertices do asset seguem modelo<<4). Mesma selecao:
+ * maior y <= ymax+2 modelo; last_ground_* idem. */
+static __attribute__((unused)) int race_ground_x(
+    const RaceData *rd, s32 x, s32 z, s32 ymax,
+                         s32 *y_out, int *surface_out)
+{
+    int found = 0; s32 best = 0; int best_surf = 0, best_group = 0;
+    int cand_n;
+    const int *cand = grid_candidates(rd, 0, x >> 4, z >> 4, &cand_n);
+    for (int ci = 0; ci < cand_n; ci++) {
+        const RaceTri *t = &rd->tris[cand ? cand[ci] : ci];
+        if (t->surface == 2) continue;
+        if (x < (t->minx << 4) || x > (t->maxx << 4) ||
+            z < (t->minz << 4) || z > (t->maxz << 4))
+            continue;
+        /* Fase 14: vertices crus fx12 mundo (FX14) quando houver */
+        const s32 *rv = (DS14_GROUNDRAW && t->prism_idx >= 0)
+                        ? t->raw_v : NULL;
+        s32 e1x = rv ? rv[3] - rv[0] : (t->v[3] - t->v[0]) << 4;
+        s32 e1z = rv ? rv[5] - rv[2] : (t->v[5] - t->v[2]) << 4;
+        s32 e2x = rv ? rv[6] - rv[0] : (t->v[6] - t->v[0]) << 4;
+        s32 e2z = rv ? rv[8] - rv[2] : (t->v[8] - t->v[2]) << 4;
+        s32 px = x - (rv ? rv[0] : t->v[0] << 4);
+        s32 pz = z - (rv ? rv[2] : t->v[2] << 4);
+        s64 det = (s64)e1x * e2z - (s64)e2x * e1z;
+        if (det == 0) continue;
+        s64 uu = ((s64)px * e2z - (s64)e2x * pz) * FX_ONE / det;
+        s64 vv = ((s64)e1x * pz - (s64)px * e1z) * FX_ONE / det;
+        if (uu < -64 || vv < -64 || uu + vv > FX_ONE + 64) continue;
+        s32 y = (rv ? rv[1] : t->v[1] << 4) +
+                (s32)(((s64)uu * (rv ? rv[4] - rv[1]
+                                     : (t->v[4] - t->v[1]) << 4)) >> 12) +
+                (s32)(((s64)vv * (rv ? rv[7] - rv[1]
+                                     : (t->v[7] - t->v[1]) << 4)) >> 12);
+        if (y > ymax + (FX(2.0f) << 4)) continue;
+        if (!found || y > best) {
+            found = 1; best = y; best_surf = t->surface;
+            best_group = t->group;
+            last_ground_normal[0] = t->normal[0];
+            last_ground_normal[1] = t->normal[1];
+            last_ground_normal[2] = t->normal[2];
+            last_ground_kind = (t->attr >> 8) & 0x1f;
+            last_ground_variant = (t->attr >> 5) & 7;
+        }
+    }
+    if (found) { *y_out = best; last_ground_group = best_group;
+                 if (surface_out) *surface_out = best_surf; }
+    return found;
+}
+
+/* ---- Fase 13 frente A: base numerica DS ----
+ * SUBPIXEL = mPos/mVelocity em fx12 mundo (16x mais fino que o
+ * fx modelo): velocidade mul12(eased, scaled mundo) sem truncar
+ * p/ modelo, integracao e push de parede acumulam a fracao;
+ * pos[]/vel[] legados = >>4. WALLCENTER = centro/centro
+ * anterior da esfera de parede a partir de pos_x/prev_pos_x.
+ * GROUND = query/snap de chao no XZ preciso (vertices seguem
+ * quantizados no asset). TURNANGLE = angulo inicial do drift
+ * exato da decompilacao (hopStartForward x row2 projetado).
+ * Padroes decididos por medicao (log no topo). */
+#ifndef DS13_SUBPIXEL
+#define DS13_SUBPIXEL 0
+#endif
+#ifndef DS13_TURNANGLE
+#define DS13_TURNANGLE 0
+#endif
+#ifndef DS13_GROUND
+#define DS13_GROUND 0
+#endif
+#ifndef DS13_WALLCENTER
+#define DS13_WALLCENTER 0
+#endif
+#ifndef DS13_PRISM
+#define DS13_PRISM 0 /* prisma KCL inteiro (com DS11_SPHERE) */
+#endif
+#ifndef DS13_SPAWNX
+#define DS13_SPAWNX 0 /* offset TT 0x800 sem truncar p/ modelo */
+#endif
+
+/* Parede (fase 3.2 - correcao do "Mario cai pra fora da pista"):
+ * a versao anterior so colidia se o CENTRO do kart caísse dentro da
+ * projecao XZ do triangulo da parede. Parede vertical projeta uma
+ * LINHA (area XZ mediana = 0 nos 576 tris da Figure-8), entao a
+ * colisao praticamente nunca disparava e o kart atravessava a
+ * barreira e caia fora da pista.
+ * Agora: capsula (circulo XZ de raio do kart) contra cada SEGMENTO
+ * XZ da parede, com a normal KCL decidindo o lado valido (a normal
+ * aponta p/ o lado dirigivel em 473/560 paredes verticais da
+ * Figure-8; nas demais, o empurrao radial resolve). A integracao
+ * anda em subpassos de <=0,12 unid. p/ nao tunelar em boost. */
+/* Fase 10 E3/E4: esfera 3D vs triangulos KCL, como
+ * CollideSphereWithCourse: centro = pos + (raio + 0x400 mundo) * up
+ * (ComputeKartCollisionCenter; up aproximado pela normal do chao,
+ * sem o quaternion de tilt), penetracao = raio - distancia ao
+ * ponto mais proximo do triangulo, push ao longo de
+ * (centro - ponto_mais_proximo). Triangulo com o centro anterior
+ * atras do plano e' ignorado (queryFlags=1 do kart).
+ * E3 parede (kinds 8/9/14/16/21): cp 1719->1770, dist -921.
+ * Push agregado max+min (E3b) e sem subpassos (E3c/E3d) pioraram
+ * cp (1693/1729/1733) e foram revertidos; fica sequencial com
+ * subpassos XZ. Normal de contato = normal do plano mais fundo
+ * (secondNormal). Antes: capsula XZ contra segmentos projetados. */
+static float tri_closest_point(const RaceTri *t, float cx, float cy,
+                               float cz, float q_out[3])
+{
+    float ax = FXF(t->v[0]), ay = FXF(t->v[1]), az = FXF(t->v[2]);
+    float bx = FXF(t->v[3]), by = FXF(t->v[4]), bz = FXF(t->v[5]);
+    float dx = FXF(t->v[6]), dy = FXF(t->v[7]), dz = FXF(t->v[8]);
+    float abx = bx - ax, aby = by - ay, abz = bz - az;
+    float acx = dx - ax, acy = dy - ay, acz = dz - az;
+    float apx = cx - ax, apy = cy - ay, apz = cz - az;
+    float d1 = abx * apx + aby * apy + abz * apz;
+    float d2 = acx * apx + acy * apy + acz * apz;
+    float qx, qy, qz;
+    if (d1 <= 0 && d2 <= 0) { qx = ax; qy = ay; qz = az; }
+    else {
+        float bpx = cx - bx, bpy = cy - by, bpz = cz - bz;
+        float d3 = abx * bpx + aby * bpy + abz * bpz;
+        float d4 = acx * bpx + acy * bpy + acz * bpz;
+        if (d3 >= 0 && d4 <= d3) { qx = bx; qy = by; qz = bz; }
+        else {
+            float vc = d1 * d4 - d3 * d2;
+            if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+                float v = d1 / (d1 - d3);
+                qx = ax + abx * v; qy = ay + aby * v; qz = az + abz * v;
+            } else {
+                float cpx = cx - dx, cpy = cy - dy, cpz = cz - dz;
+                float d5 = abx * cpx + aby * cpy + abz * cpz;
+                float d6 = acx * cpx + acy * cpy + acz * cpz;
+                if (d6 >= 0 && d5 <= d6) { qx = dx; qy = dy; qz = dz; }
+                else {
+                    float vb = d5 * d2 - d1 * d6;
+                    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+                        float w = d2 / (d2 - d6);
+                        qx = ax + acx * w; qy = ay + acy * w;
+                        qz = az + acz * w;
+                    } else {
+                        float va = d3 * d6 - d5 * d4;
+                        if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+                            float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                            qx = bx + (dx - bx) * w;
+                            qy = by + (dy - by) * w;
+                            qz = bz + (dz - bz) * w;
+                        } else {
+                            float den = 1.0f / (va + vb + vc);
+                            float v = vb * den, w = vc * den;
+                            qx = ax + abx * v + acx * w;
+                            qy = ay + aby * v + acy * w;
+                            qz = az + abz * v + acz * w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    q_out[0] = qx; q_out[1] = qy; q_out[2] = qz;
+    float ex = cx - qx, ey = cy - qy, ez = cz - qz;
+    return sqrtf(ex * ex + ey * ey + ez * ez);
+}
+
+static int sphere_tri_push(const RaceTri *t, float cx, float cy,
+                           float cz, float R, float *pen_out,
+                           float push[3])
+{
+    float q[3];
+    float dist = tri_closest_point(t, cx, cy, cz, q);
+    if (dist >= R) return 0;
+    float pen = R - dist;
+    *pen_out = pen;
+    if (dist > 0.0001f) {
+        float sc = pen / dist;
+        push[0] = (cx - q[0]) * sc;
+        push[1] = (cy - q[1]) * sc;
+        push[2] = (cz - q[2]) * sc;
+    } else {
+        push[0] = t->normal[0] / 4096.0f * pen;
+        push[1] = t->normal[1] / 4096.0f * pen;
+        push[2] = t->normal[2] / 4096.0f * pen;
+    }
+    return 1;
+}
+
+static void sphere_center(const RaceKart *k, float R, float c[3],
+                          float pc[3])
+{
+#if DS15_WALLUP
+    /* ComputeKartCollisionCenter: up = row1 do combinado (tilt) */
+    float upx = FXF(k->rot_row[1][0]), upy = FXF(k->rot_row[1][1]),
+          upz = FXF(k->rot_row[1][2]);
+#else
+    float upx = FXF(k->ground_normal[0]), upy = FXF(k->ground_normal[1]),
+          upz = FXF(k->ground_normal[2]);
+#endif
+    float ul = sqrtf(upx * upx + upy * upy + upz * upz);
+    if (ul < 0.5f) { upx = 0; upy = 1; upz = 0; ul = 1; }
+    upx /= ul; upy /= ul; upz /= ul;
+    float coff = R + 0.015625f; /* raio + 0x400 mundo (modelo) */
+#if DS13_SUBPIXEL && DS13_WALLCENTER
+    if (k->pos_x_sync) {
+        for (int a = 0; a < 3; a++) {
+            c[a] = k->pos_x[a] / 65536.0f;
+            pc[a] = k->prev_pos_x[a] / 65536.0f;
+        }
+        c[0] += upx * coff; c[1] += upy * coff; c[2] += upz * coff;
+        pc[0] += upx * coff; pc[1] += upy * coff; pc[2] += upz * coff;
+        return;
+    }
+#endif
+    c[0] = FXF(k->pos[0]) + upx * coff;
+    c[1] = FXF(k->pos[1]) + upy * coff;
+    c[2] = FXF(k->pos[2]) + upz * coff;
+    pc[0] = FXF(k->prev_pos[0]) + upx * coff;
+    pc[1] = FXF(k->prev_pos[1]) + upy * coff;
+    pc[2] = FXF(k->prev_pos[2]) + upz * coff;
+}
+
+static int prev_behind_plane(const RaceTri *t, const float pc[3])
+{
+    float nx = t->normal[0] / 4096.0f, ny = t->normal[1] / 4096.0f,
+          nz = t->normal[2] / 4096.0f;
+    float d = (pc[0] - FXF(t->v[0])) * nx + (pc[1] - FXF(t->v[1])) * ny +
+              (pc[2] - FXF(t->v[2])) * nz;
+    return d < 0.0f;
+}
+
+static __attribute__((unused)) void collide_walls(const RaceData *rd, RaceKart *k, fx32 radius)
+{
+    float R = FXF(radius);
+    float deepest = 0.0f;
+    int cand_n;
+    const int *cand = grid_candidates(rd, 1, k->pos[0], k->pos[2],
+                                      &cand_n);
+    for (int pass = 0; pass < DS15_WALL_PASSES; pass++) {
+        float c[3], pc[3];
+        sphere_center(k, R, c, pc);
+        for (int ci = 0; ci < cand_n; ci++) {
+            const RaceTri *t = &rd->tris[cand ? cand[ci] : ci];
+            int tkind = (t->attr >> 8) & 0x1f;
+            if (t->surface != 2 && tkind != 15) continue;
+            if (c[0] < FXF(t->minx) - R || c[0] > FXF(t->maxx) + R ||
+                c[2] < FXF(t->minz) - R || c[2] > FXF(t->maxz) + R)
+                continue;
+            if (prev_behind_plane(t, pc)) continue;
+            float pen, push[3];
+            if (!sphere_tri_push(t, c[0], c[1], c[2], R, &pen, push))
+                continue;
+            if (tkind == 15 && rd->ktpc_count > 0 &&
+                rd->cpoi_count > 0)
+                k->cannon = 1; /* boca do canhao (fase 16) */
+            if (DS13_SUBPIXEL && k->pos_x_sync) {
+                /* push acumula a fracao fx12 mundo (fase 13) */
+                for (int a = 0; a < 3; a++) {
+                    k->pos_x[a] += (s32)(push[a] * 65536.0f);
+                    k->pos[a] = k->pos_x[a] >> 4;
+                }
+            } else {
+                k->pos[0] += FX(push[0]);
+                k->pos[1] += FX(push[1]);
+                k->pos[2] += FX(push[2]);
+            }
+            c[0] += push[0]; c[1] += push[1]; c[2] += push[2];
+            if (pen > deepest) {
+                deepest = pen;
+                k->contact_touch = 1;
+                k->contact_kind = (t->attr >> 8) & 0x1f;
+                k->contact_variant = (t->attr >> 5) & 7;
+                float nx = t->normal[0] / 4096.0f;
+                float nz = t->normal[2] / 4096.0f;
+                float nl = sqrtf(nx * nx + nz * nz);
+                if (nl > 0.001f) {
+                    k->contact_nx = FX(nx / nl);
+                    k->contact_nz = FX(nz / nl);
+                }
+            }
+        }
+    }
+}
+
+/* ---- Fase 11 frente A: estado DS conjunto ----
+ * Toggles de ablacao (medir conjunto x partes; padrao = conjunto):
+ * TILT quaternion/rows/forward/groundFactor, SPHERE esfera
+ * chao+parede agregada (CollideSphereWithCourse), HITFACTOR
+ * mSpeedLimitHitFactor aplicado, ORDER ordem motion->collision
+ * (boost decrementa no forward-speed, drift nasce/termina no
+ * motion, superficie refresca na colisao). */
+#ifndef DS11_TILT
+#define DS11_TILT 1
+#endif
+#ifndef DS11_SPHERE
+#define DS11_SPHERE 0 /* revertido fase 11, ver log */
+#endif
+#ifndef DS11_HITFACTOR
+#define DS11_HITFACTOR 1
+#endif
+#ifndef DS11_ORDER
+#define DS11_ORDER 1
+#endif
+#ifndef DS11_BOOSTROT
+#define DS11_BOOSTROT 1
+#endif
+#ifndef DS11_SLOPE
+#define DS11_SLOPE 1 /* fase 15: ligado c/ DS15_SLOPE_THR=0 */
+#endif
+#ifndef DS11_BOOSTDEC
+#define DS11_BOOSTDEC 0 /* revertido fase 11 */
+#endif
+#ifndef DS11_DRIFTEND_CONTACT
+#define DS11_DRIFTEND_CONTACT 0 /* revertido fase 11 */
+#endif
+#ifndef DS11_DRIFTSTART
+#define DS11_DRIFTSTART 1
+#endif
+#ifndef DS11_TURNEDVEL
+#define DS11_TURNEDVEL 1
+#endif
+#ifndef DS11_KEEP_BIT4
+#define DS11_KEEP_BIT4 0
+#endif
+#ifndef DS11_HITQUEUE_START
+#define DS11_HITQUEUE_START 1
+#endif
+
+/* ---- Fase 12 frente A: D1 params fx12 + giro/heading exatos ----
+ * Toggles de ablacao (padrao decidido por medicao nos 32 ghosts,
+ * ver log no topo): PARAMS = speed/limite/aceleracao em fx12
+ * mundo com os params crus do GHO1 (sem o >>4 do KartParams);
+ * HEADING = heading/turn goal/turn rate/turn angle/drift rate/
+ * heading rate em unidades u16/volta com as formulas da
+ * decompilacao (ApplyKartTurn/AdvanceKartTurnHeading/
+ * AdvanceKartDriftTurnAngle); RESPAWN = espera fiel (kind10/11
+ * ou y<0, 121 frames, slot do checkpoint atual, drop +0x28000);
+ * SURFACE_TIMING = fator/ease de superficie refrescados na
+ * colisao (RefreshKartSurface) em vez de no motion. */
+#ifndef DS12_PARAMS
+#define DS12_PARAMS 0
+#endif
+#ifndef DS12_HEADING
+#define DS12_HEADING 0
+#endif
+#ifndef DS12_RESPAWN
+#define DS12_RESPAWN 0
+#endif
+#ifndef DS12_SURFACE_TIMING
+#define DS12_SURFACE_TIMING 0
+#endif
+#ifndef DS12_VERTICAL
+#define DS12_VERTICAL 0
+#endif
+#ifndef DS12_SPAWN
+#define DS12_SPAWN 1 /* fase 12: ligado (cp 1815->1844) */
+#endif
+
+
+/* MUL_FIXED12_NO_ROUND / ROUNDED da decompilacao (types.h) */
+static s32 mul12(s32 a, s32 b) { return (s32)(((s64)a * b) >> 12); }
+static s32 mul12r(s32 a, s32 b)
+{ return (s32)(((s64)a * b + 0x800) >> 12); }
+/* FX_Div do SDK: (a<<12)/b truncado p/ zero */
+static s32 fx_div12(s32 a, s32 b)
+{ return b ? (s32)(((s64)a << 12) / b) : 0; }
+/* unidades u16/volta -> rad fx32 (25736 = 2*pi*4096) */
+static fx32 units_to_rad(s32 u)
+{ return (fx32)(((s64)u * 25736 + (u >= 0 ? 32768 : -32768)) /
+                65536); }
+static s32 rad_to_units(fx32 r)
+{ return (s32)(((s64)r * 65536 + (r >= 0 ? 12868 : -12868)) /
+               25736); }
+static int wrap_units(s32 u)
+{
+    u &= 0xffff;
+    return u >= 32768 ? u - 65536 : u;
+}
+/* Sincroniza o estado preciso com os campos legados. Escrita
+ * externa (spawn/respawn/cannon/spin/item) muda speed/yaw sem
+ * passar pelo estado preciso: detecta pela divergencia e
+ * reancora. Dentro do frame quem manda e' o estado preciso e
+ * os legados sao escritos a partir dele. */
+static void ds12_sync_in(RaceKart *k)
+{
+    if (!k->ds12_sync) {
+        k->speed_x = k->speed << 4;
+        k->speed_limit_x = k->speed_limit << 4;
+        k->vel_len_x = k->vel_len << 4;
+        k->heading_x = wrap_units(rad_to_units(k->yaw));
+        k->turn_goal_x = rad_to_units(k->turn_goal);
+        k->turn_rate_x = rad_to_units(k->turn_rate_state);
+        k->turn_angle_x = rad_to_units(k->turn_angle);
+        k->drift_rate_x = rad_to_units(k->drift_angle_rate);
+        k->heading_rate_x = rad_to_units(k->heading_rate);
+        k->ease_factor = FX_ONE;
+        k->respawn_wait = 0; k->respawn_slot = -1;
+        k->respawn_vel_scale = FX_ONE;
+        k->respawn_fall = 0; k->respawn_slow_stop = 0;
+        k->ds12_sync = 1;
+        return;
+    }
+    if ((k->speed_x >> 4) != k->speed) k->speed_x = k->speed << 4;
+    if ((k->speed_limit_x >> 4) != k->speed_limit)
+        k->speed_limit_x = k->speed_limit << 4;
+    if (wrap_units(k->heading_x - rad_to_units(k->yaw)) > 2 ||
+        wrap_units(k->heading_x - rad_to_units(k->yaw)) < -2)
+        k->heading_x = wrap_units(rad_to_units(k->yaw));
+    if (rad_to_units(k->turn_angle) - k->turn_angle_x > 2 ||
+        rad_to_units(k->turn_angle) - k->turn_angle_x < -2)
+        k->turn_angle_x = rad_to_units(k->turn_angle);
+}
+static void ds12_sync_speed(RaceKart *k)
+{ k->speed = k->speed_x >> 4; }
+static void ds12_sync_yaw(RaceKart *k)
+{
+    k->heading_x = wrap_units(k->heading_x);
+    k->yaw = units_to_rad(k->heading_x);
+}
+/* Fase 13: reancora pos_x onde pos[] foi escrito por fora da
+ * integracao precisa (spawn/respawn/snap de chao/teleporte de
+ * item/teste). Eixo nao tocado mantem a fracao subpixel. */
+static void ds13_sync_in(RaceKart *k)
+{
+    if (!k->pos_x_sync) {
+        for (int a = 0; a < 3; a++) {
+            k->pos_x[a] = k->pos[a] << 4;
+            k->prev_pos_x[a] = k->pos_x[a];
+            k->vel_x[a] = k->vel[a] << 4;
+        }
+        k->pos_x_sync = 1;
+        return;
+    }
+    for (int a = 0; a < 3; a++)
+        if ((k->pos_x[a] >> 4) != k->pos[a])
+            k->pos_x[a] = k->pos[a] << 4;
+}
+
+
+/* RefreshKartSurface (kart_ground_contact.c): grupo pela funcao
+ * de superficie do kind, target = surf_factor[grupo] (grupo 0 =
+ * 1,0; fator do personagem ja multiplicado arredondado em
+ * InitKartPhysicalParams quando <1), suaviza x0,3 arredondado
+ * p/ baixo e na hora p/ cima, ease = ease[grupo]. Painel
+ * kind7/18 (grupo 8) e kind19 (grupo 11): boost 60f; kind18
+ * liga o piso 0x8800 enquanto estiver nele. */
+static void refresh_surface(RaceKart *k, const RaceData *rd,
+                            const KartParams *par, int group,
+                            int kind)
+{
+    fx32 target = group == 0 ? FX_ONE : par->surf_factor[group];
+    if (target < FX_ONE) {
+        fx32 cf = (k->char_row >= 0 && k->char_row < rd->char_count)
+                  ? rd->char_surf[k->char_row]
+                  : rd->char_surf_factor;
+        target = mul12r(target, cf);
+    }
+    if (k->surf_factor_state == 0) k->surf_factor_state = FX_ONE;
+    if (target >= k->surf_factor_state)
+        k->surf_factor_state = target;
+    else
+        k->surf_factor_state +=
+            mul12r(target - k->surf_factor_state, 1228);
+    k->ease_factor = par->ease[group];
+    k->boost_floor = kind == 18;
+    if (kind == 7 || kind == 18 || kind == 19) {
+        k->boost_timer = 60;
+        k->boost_is_item = 1;
+        k->events |= RACE_EV_BOOST;
+    }
+}
+
+static float v3_dot_f(const float a[3], const float b[3])
+{ return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+static void v3_cross_f(const float a[3], const float b[3], float o[3])
+{
+    o[0] = a[1] * b[2] - a[2] * b[1];
+    o[1] = a[2] * b[0] - a[0] * b[2];
+    o[2] = a[0] * b[1] - a[1] * b[0];
+}
+static float v3_len_f(const float a[3]) { return sqrtf(v3_dot_f(a, a)); }
+
+/* Quaternion fx12 (x,y,z,w). TryQuaternionFromVectors(up, alvo):
+ * cross/sqrt((dot+1)*2), w = sqrt/2; sinal continuo c/ o anterior
+ * (AdvanceKartQuaternionFromVector zera y: cross(up,n) ja tem y=0). */
+static void quat_from_up_to(const float target[3], fx32 prev_w,
+                            fx32 q[4])
+{
+    float tl = v3_len_f(target);
+    float t[3] = {0, 1, 0};
+    if (tl > 0.001f) { t[0] = target[0] / tl; t[1] = target[1] / tl;
+                       t[2] = target[2] / tl; }
+    float dot = t[1];
+    float s = sqrtf((dot + 1.0f) * 2.0f);
+    if (s <= 0.0001f) { q[0] = q[1] = q[2] = 0; q[3] = FX_ONE; return; }
+    float up[3] = {0, 1, 0}, cr[3];
+    v3_cross_f(up, t, cr);
+    q[0] = FX(cr[0] / s); q[1] = 0; q[2] = FX(cr[2] / s);
+    q[3] = FX(s * 0.5f);
+    if ((q[3] < 0 && prev_w > 0) || (q[3] > 0 && prev_w < 0)) {
+        q[0] = -q[0]; q[2] = -q[2]; q[3] = -q[3];
+    }
+}
+static void quat_normalize(fx32 q[4])
+{
+    float l = sqrtf((float)q[0] * q[0] + (float)q[1] * q[1] +
+                    (float)q[2] * q[2] + (float)q[3] * q[3]);
+    if (l < 1.0f) { q[0] = q[1] = q[2] = 0; q[3] = FX_ONE; return; }
+    for (int i = 0; i < 4; i++) q[i] = (fx32)(q[i] * 4096.0f / l);
+}
+/* QuaternionBlend + normaliza (DS normaliza o combinado; aqui o
+ * tilt, p/ as linhas sairem ortonormais). */
+static void quat_blend(fx32 cur[4], const fx32 target[4], fx32 blend)
+{
+    for (int i = 0; i < 4; i++)
+        cur[i] += fx_mul(blend, target[i] - cur[i]);
+    quat_normalize(cur);
+}
+static void quat_rotate(const fx32 q[4], const float v[3], float o[3])
+{
+    float x = FXF(q[0]), y = FXF(q[1]), z = FXF(q[2]), w = FXF(q[3]);
+    float uv[3] = { y * v[2] - z * v[1], z * v[0] - x * v[2],
+                    x * v[1] - y * v[0] };
+    float uuv[3] = { y * uv[2] - z * uv[1], z * uv[0] - x * uv[2],
+                     x * uv[1] - y * uv[0] };
+    for (int i = 0; i < 3; i++) o[i] = v[i] + 2.0f * (w * uv[i] + uuv[i]);
+}
+/* linhas do heading (sem tilt): row0 lado esq., row1 up, row2 frente */
+static void heading_rows(fx32 yaw, float row[3][3])
+{
+    float s = sinf(FXF(yaw)), c = cosf(FXF(yaw));
+    row[0][0] = -c; row[0][1] = 0; row[0][2] = s;
+    row[1][0] = 0;  row[1][1] = 1; row[1][2] = 0;
+    row[2][0] = -s; row[2][1] = 0; row[2][2] = -c;
+}
+static void ds_state_init(RaceKart *k)
+{
+    float row[3][3];
+    heading_rows(k->yaw, row);
+    for (int i = 0; i < 3; i++)
+        for (int a = 0; a < 3; a++) k->rot_row[i][a] = FX(row[i][a]);
+    k->tilt_quat[0] = k->tilt_quat[1] = k->tilt_quat[2] = 0;
+    k->tilt_quat[3] = FX_ONE;
+    k->air_tilt_quat[0] = k->air_tilt_quat[1] = k->air_tilt_quat[2] = 0;
+    k->air_tilt_quat[3] = FX_ONE;
+    for (int a = 0; a < 3; a++) {
+        k->draw_pos[a] = k->pos[a];
+        k->prev_pos[a] = k->pos[a];
+        k->fwd[a] = k->rot_row[2][a];
+        k->turned_fwd[a] = k->rot_row[2][a];
+        k->signed_turned_fwd[a] = k->rot_row[2][a];
+        k->push_vel[a] = 0; k->point_motion[a] = 0;
+        k->contact_normal[a] = 0;
+    }
+    k->quat_blend = 491; /* FIXED12_RATIO(12,100) do ResetKart */
+    k->ground_factor = FX_ONE;
+    k->vel_scale = FX_ONE;
+    k->air_tilt_angle = 0;
+    k->turn_goal = 0;
+    k->drift_armed = 0;
+    k->boost_floor = 0;
+    k->attractor_on = 0;
+    k->course_hit_timer = 0;
+    k->landing_timer = 0;
+    k->ds12_sync = 0; /* reancora speed/heading precisos no spawn */
+    k->pos_x_sync = 0; /* fase 13: idem pos_x */
+    k->ease_factor = FX_ONE;
+    k->respawn_wait = 0; k->respawn_slot = -1;
+    k->respawn_fall = 0; k->respawn_slow_stop = 0;
+    k->respawn_landing = 0; k->sink_frames = 0;
+    k->respawn_water = 0;
+    if (k->ground_normal[0] == 0 && k->ground_normal[1] == 0 &&
+        k->ground_normal[2] == 0)
+        k->ground_normal[1] = FX_ONE;
+    k->ds_init = 1;
+}
+/* AdvanceKartOrientation + AdvanceKartDrawState (linhas/drawPos):
+ * alvo do tilt = normal do chao (ou air-tilt apos 5 frames no ar,
+ * blend 0,06 e velocityScale = |dot(velDir,row2)| min 0,7). */
+static void ds_orientation(RaceKart *k, const float ground_n[3])
+{
+    k->vel_scale = FX_ONE;
+    if (k->air_frames > 5) {
+        k->quat_blend = 246; /* FIXED12_RATIO(6,100) */
+        if (k->vel_len >= 256 && k->rot_row[1][1] > 0) {
+            /* ComputeKartAirTiltQuaternion: up girado em torno do
+             * eixo lateral do heading pelo mAirTiltAngle */
+            float axis[3], up[3] = {0, 1, 0}, tilted[3];
+            float row[3][3];
+            heading_rows(k->yaw, row);
+            axis[0] = row[0][0]; axis[1] = row[0][1]; axis[2] = row[0][2];
+            float ang = k->air_tilt_angle * 6.2831853f / 65536.0f;
+            float ca = cosf(ang), sa = sinf(ang), cr[3];
+            v3_cross_f(axis, up, cr);
+            float d = v3_dot_f(axis, up);
+            for (int i = 0; i < 3; i++)
+                tilted[i] = up[i] * ca + cr[i] * sa +
+                            axis[i] * d * (1.0f - ca);
+            quat_from_up_to(tilted, k->air_tilt_quat[3],
+                            k->air_tilt_quat);
+            if (!k->hopping) {
+                float vd[3] = { FXF(k->vel_dir[0]), FXF(k->vel_dir[1]),
+                                FXF(k->vel_dir[2]) };
+                float r2[3] = { FXF(k->rot_row[2][0]),
+                                FXF(k->rot_row[2][1]),
+                                FXF(k->rot_row[2][2]) };
+                float dot = fabsf(v3_dot_f(vd, r2));
+#if !DS15_VELSCALE_OFF
+                k->vel_scale = FX(dot < 0.7f ? 0.7f : dot);
+#endif
+            }
+        }
+    } else {
+        quat_from_up_to(ground_n, k->air_tilt_quat[3],
+                        k->air_tilt_quat);
+    }
+    quat_blend(k->tilt_quat, k->air_tilt_quat, k->quat_blend);
+    float row[3][3];
+    heading_rows(k->yaw, row);
+    for (int i = 0; i < 3; i++) {
+        float o[3];
+        quat_rotate(k->tilt_quat, row[i], o);
+        for (int a = 0; a < 3; a++) k->rot_row[i][a] = FX(o[a]);
+    }
+    for (int a = 0; a < 3; a++) k->draw_pos[a] = k->pos[a];
+}
+
+/* CollideSphereWithCourse (queryFlags=1 do kart): esfera no centro
+ * de colisao, penetracao por plano/borda, push agregado max+min
+ * por eixo separado chao (first) x parede (second), kind16 extra,
+ * lowestOffset, pointMotion XZ da parede, lista de hits p/
+ * PickCollisionHitValue (maior bit dentro da mascara). */
+typedef struct {
+    u32 bits;
+    float push[3];
+    float normal[3];        /* deepest ground (firstNormal) */
+    float second_normal[3]; /* deepest wall */
+    float lowest[3];        /* lowestOffset (modelo) */
+    float point_motion[3];
+    u16 hit_value[16];
+    u32 hit_bits[16];
+    int hit_count;
+    int any;
+} SphereHit;
+
+static __attribute__((unused)) int sphere_pick(const SphereHit *h, u32 mask)
+{
+    int best = -1; u32 best_bits = 0;
+    for (int i = 0; i < h->hit_count; i++) {
+        u32 m = mask & h->hit_bits[i];
+        if (m && (best < 0 || m > best_bits)) {
+            best = i; best_bits = m;
+        }
+    }
+    return best < 0 ? 0 : h->hit_value[best];
+}
+
+static __attribute__((unused)) void collide_sphere_course(const RaceData *rd, RaceKart *k,
+                                  fx32 radius, SphereHit *h)
+{
+    memset(h, 0, sizeof(*h));
+    h->normal[1] = 1.0f; h->second_normal[1] = 1.0f;
+    h->lowest[1] = FXF(radius) * 2.0f;
+    float R = FXF(radius);
+    float up[3] = { FXF(k->rot_row[1][0]), FXF(k->rot_row[1][1]),
+                    FXF(k->rot_row[1][2]) };
+    float coff = R + 0.015625f; /* raio + 0x400 mundo */
+    float c[3], pc[3];
+    for (int a = 0; a < 3; a++) {
+        pc[a] = FXF(k->draw_pos[a]) + up[a] * coff;
+        c[a] = pc[a] + FXF(k->pos[a] - k->prev_pos[a]);
+    }
+    float first_max[3] = {0, 0, 0}, first_min[3] = {0, 0, 0};
+    float second_max[3] = {0, 0, 0}, second_min[3] = {0, 0, 0};
+    float extra_max[3] = {0, 0, 0}, extra_min[3] = {0, 0, 0};
+    float max_xz[3] = {0, 0, 0}, min_xz[3] = {0, 0, 0};
+    float deepest_g = -1.0f, deepest_w = -1.0f;
+    int cand_n;
+    const int *cand = grid_candidates(rd, 2, FX(c[0]), FX(c[2]),
+                                      &cand_n);
+    for (int ci = 0; ci < cand_n; ci++) {
+        const RaceTri *t = &rd->tris[cand ? cand[ci] : ci];
+        #if !DS11_KEEP_BIT4
+        if (t->attr & 0x10) continue; /* queryFlags 1 */
+#endif
+        if (c[0] < FXF(t->minx) - R || c[0] > FXF(t->maxx) + R ||
+            c[2] < FXF(t->minz) - R || c[2] > FXF(t->maxz) + R)
+            continue;
+        float n[3] = { t->normal[0] / 4096.0f, t->normal[1] / 4096.0f,
+                       t->normal[2] / 4096.0f };
+        float rel[3] = { c[0] - FXF(t->v[0]), c[1] - FXF(t->v[1]),
+                         c[2] - FXF(t->v[2]) };
+        float d = v3_dot_f(rel, n); /* planeDistance (modelo) */
+        float pen0 = R - d;
+        if (pen0 < 0.0f || pen0 > 1.875f) continue; /* 0x1e000 mundo */
+        /* ponto mais proximo: distancia no plano ao prisma
+         * (centro atras do plano so conta se a projecao esta
+         * dentro/perto do triangulo, como as edge distances DS) */
+        float q[3];
+        tri_closest_point(t, c[0], c[1], c[2], q);
+        float dq[3] = { c[0] - q[0], c[1] - q[1], c[2] - q[2] };
+        float dist2 = v3_dot_f(dq, dq);
+        float in_plane2 = dist2 - d * d;
+        if (in_plane2 < 0.0f) in_plane2 = 0.0f;
+        if (in_plane2 >= R * R) continue;
+        float pen = sqrtf(R * R - in_plane2) - d;
+        if (pen < 0.0f || pen > 1.875f) continue;
+        int kind = (t->attr >> 8) & 0x1f;
+        u32 tri_bits = (kind < 32) ? (1u << kind) : 0;
+        tri_bits |= 1u << (((t->attr & 0xc) >> 2) + 0x1a);
+        tri_bits |= (u32)(t->attr & 2) << 0x17;
+        float offset[3] = { pen * n[0], pen * n[1], pen * n[2] };
+        /* centro anterior atras do plano / afastando >0x333 mundo:
+         * sem hit, mas parede registra offset XZ p/ pointMotion */
+        float prev_rel[3] = { pc[0] - FXF(t->v[0]),
+                              pc[1] - FXF(t->v[1]),
+                              pc[2] - FXF(t->v[2]) };
+        float prev_d = v3_dot_f(prev_rel, n);
+        float move[3] = { c[0] - pc[0], c[1] - pc[1], c[2] - pc[2] };
+        if (prev_d < 0.0f || v3_dot_f(move, n) > 0.0125f) {
+            if (tri_bits & 0x214300u) {
+                if (offset[0] > max_xz[0]) max_xz[0] = offset[0];
+                else if (offset[0] < min_xz[0]) min_xz[0] = offset[0];
+                if (offset[2] > max_xz[2]) max_xz[2] = offset[2];
+                else if (offset[2] < min_xz[2]) min_xz[2] = offset[2];
+            }
+            continue;
+        }
+        float low[3] = { q[0] - c[0], q[1] - c[1], q[2] - c[2] };
+        if (low[1] < h->lowest[1]) {
+            h->lowest[0] = low[0]; h->lowest[1] = low[1];
+            h->lowest[2] = low[2];
+        }
+        if (tri_bits & 0x1e34efu) {
+            for (int a = 0; a < 3; a++) {
+                if (offset[a] > first_max[a]) first_max[a] = offset[a];
+                else if (offset[a] < first_min[a])
+                    first_min[a] = offset[a];
+            }
+            if (pen >= deepest_g) {
+                deepest_g = pen;
+                h->normal[0] = n[0]; h->normal[1] = n[1];
+                h->normal[2] = n[2];
+            }
+        } else if (tri_bits & 0x214300u) {
+            if (tri_bits & 0x10000u) {
+                for (int a = 0; a < 3; a++) {
+                    if (offset[a] > extra_max[a]) extra_max[a] = offset[a];
+                    else if (offset[a] < extra_min[a])
+                        extra_min[a] = offset[a];
+                }
+            } else {
+                for (int a = 0; a < 3; a++) {
+                    if (offset[a] > second_max[a])
+                        second_max[a] = offset[a];
+                    else if (offset[a] < second_min[a])
+                        second_min[a] = offset[a];
+                }
+            }
+            if (pen >= deepest_w) {
+                deepest_w = pen;
+                h->second_normal[0] = n[0]; h->second_normal[1] = n[1];
+                h->second_normal[2] = n[2];
+            }
+            if (offset[0] > max_xz[0]) max_xz[0] = offset[0];
+            else if (offset[0] < min_xz[0]) min_xz[0] = offset[0];
+            if (offset[2] > max_xz[2]) max_xz[2] = offset[2];
+            else if (offset[2] < min_xz[2]) min_xz[2] = offset[2];
+        }
+        h->bits |= tri_bits;
+        h->any = 1;
+        if (h->hit_count == 16) h->hit_count--;
+        h->hit_bits[h->hit_count] = tri_bits;
+        h->hit_value[h->hit_count] = t->attr;
+        h->hit_count++;
+    }
+    if (!h->any) return;
+    float off[3];
+    off[1] = (first_max[1] > second_max[1] ? first_max[1]
+                                           : second_max[1]) +
+             (first_min[1] < second_min[1] ? first_min[1]
+                                           : second_min[1]);
+    if (h->bits & 0x10000u) {
+        int merge_extra = 1;
+        if ((h->bits & 0x1e34efu) && !(h->bits & 0x400u) &&
+            !(h->bits & 0x800u)) {
+            if (h->lowest[1] * h->lowest[1] <
+                h->lowest[0] * h->lowest[0] +
+                h->lowest[2] * h->lowest[2]) {
+                off[1] = 0.0f;
+                h->bits &= 0xffe1cb10u;
+                h->normal[0] = h->normal[1] = h->normal[2] = 0.0f;
+            } else {
+                h->bits &= ~0x10000u;
+                merge_extra = 0;
+            }
+        } else {
+            h->bits &= ~0x10000u;
+        }
+        if (merge_extra) {
+            if (extra_max[1] > off[1]) off[1] = extra_max[1];
+            if (extra_max[0] > second_max[0]) second_max[0] = extra_max[0];
+            if (extra_min[0] < second_min[0]) second_min[0] = extra_min[0];
+            if (extra_max[2] > second_max[2]) second_max[2] = extra_max[2];
+            if (extra_min[2] < second_min[2]) second_min[2] = extra_min[2];
+        }
+    }
+    off[0] = (first_max[0] > second_max[0] ? first_max[0]
+                                           : second_max[0]) +
+             (first_min[0] < second_min[0] ? first_min[0]
+                                           : second_min[0]);
+    off[2] = (first_max[2] > second_max[2] ? first_max[2]
+                                           : second_max[2]) +
+             (first_min[2] < second_min[2] ? first_min[2]
+                                           : second_min[2]);
+    h->push[0] = off[0]; h->push[1] = off[1]; h->push[2] = off[2];
+    /* pointMotion XZ da parede (tangencial ao forward) */
+    if (h->bits & 0x214300u) {
+        float mx = max_xz[0] + min_xz[0];
+        float mz = max_xz[2] + min_xz[2];
+        float cross = mx * h->second_normal[2] -
+                      mz * h->second_normal[0];
+        if (cross < -0.0001f || cross > 0.0001f) {
+            float fw[3] = { FXF(k->turned_fwd[0]), 0,
+                            FXF(k->turned_fwd[2]) };
+            float pmx = mx - (mx * fw[0]) * fw[0];
+            float pmz = mz - (mz * fw[2]) * fw[2];
+            float first_xz[2] = { first_max[0] + first_min[0],
+                                  first_max[2] + first_min[2] };
+            if (pmx * first_xz[0] + pmz * first_xz[1] >= 0.0f) {
+                float l = sqrtf(pmx * pmx + pmz * pmz);
+                if (l > 0.0001f) {
+                    float sc = (R / 32.0f) / l; /* radius>>5 mundo */
+                    h->point_motion[0] += pmx * sc;
+                    h->point_motion[2] += pmz * sc;
+                }
+            }
+        }
+    }
+}
+
+/* ---- Fase 13: CollideSphereWithCourse inteiro (prisma KCL) ----
+ * Porte fiel de ITCM/sphere_collision.c (queryFlags=1 do kart)
+ * em fx12 mundo: distancias de plano/borda, penetracao por
+ * sqrt(r^2-d^2)-planeDistance nas bordas/cantos, push agregado
+ * max+min separado chao/parede/kind16, lowestOffset, pointMotion
+ * e lista de hits p/ PickCollisionHitValue. Diferencas p/ o DS:
+ * vertices/normais de borda reconstruídos do asset quantizado
+ * (modelo<<4), candidatos pela grade XZ 3x3 (DS: octree KCL),
+ * sem MapObj (collision slots). Saida no mesmo SphereHit float
+ * modelo da esfera aproximada. */
+static s32 dot12(const s32 a[3], const s32 b[3])
+{
+    return (s32)(((s64)a[0] * b[0] + (s64)a[1] * b[1] +
+                  (s64)a[2] * b[2]) >> 12);
+}
+static s64 isqrt64(s64 x)
+{
+    s64 r = (s64)sqrt((double)x);
+    while ((r + 1) * (r + 1) <= x) r++;
+    while (r * r > x) r--;
+    return r;
+}
+static __attribute__((unused)) void collide_prism_course(
+    const RaceData *rd, RaceKart *k, s32 radius_x, SphereHit *h)
+{
+    memset(h, 0, sizeof(*h));
+    h->normal[1] = 1.0f; h->second_normal[1] = 1.0f;
+    h->lowest[1] = radius_x / 32768.0f; /* radius*2 modelo */
+    s32 center[3], prev_center[3];
+    {
+        s32 base[3], prev_base[3];
+        if (DS13_SUBPIXEL && k->pos_x_sync) {
+            for (int a = 0; a < 3; a++) {
+                base[a] = k->pos_x[a];
+                prev_base[a] = k->prev_pos_x[a];
+            }
+        } else {
+            for (int a = 0; a < 3; a++) {
+                base[a] = k->pos[a] << 4;
+                prev_base[a] = k->prev_pos[a] << 4;
+            }
+        }
+        /* ComputeKartCollisionCenter: drawPos(=prev) + moveDelta
+         * + row1*(radius+0x400); prevCenter sem o moveDelta */
+        for (int a = 0; a < 3; a++) {
+            s32 off = mul12(radius_x + 0x400, k->rot_row[1][a]);
+            prev_center[a] = prev_base[a] + off;
+            center[a] = base[a] + off;
+        }
+    }
+    s32 first_max[3] = {0, 0, 0}, first_min[3] = {0, 0, 0};
+    s32 second_max[3] = {0, 0, 0}, second_min[3] = {0, 0, 0};
+    s32 extra_max[3] = {0, 0, 0}, extra_min[3] = {0, 0, 0};
+    s32 max_xz[3] = {0, 0, 0}, min_xz[3] = {0, 0, 0};
+    s32 deepest_g = -1, deepest_w = -1;
+    s32 lowest[3] = {0, radius_x * 2, 0};
+    u32 hit_bits_all = 0;
+    int cand_n;
+    const int *cand = grid_candidates(rd, 2, center[0] >> 4,
+                                      center[2] >> 4, &cand_n);
+    for (int ci = 0; ci < cand_n; ci++) {
+        const RaceTri *t = &rd->tris[cand ? cand[ci] : ci];
+        if (t->attr & 0x10) continue; /* queryFlags 1 */
+        s32 tp[3], rel[3], en[3][3], pn[3];
+        s32 third_off = t->third_offset;
+        /* Fase 14: prisma cru do FX14 (pos/normais/third_offset
+         * originais do KCL; mapeamento a/b/c conferido contra a
+         * reconstrucao: erro <0,001 e third_offset == length). */
+        const RaceKclPrismX *rp = (DS14_PRISMRAW &&
+            t->prism_idx >= 0 && rd->kcl_prism_x)
+            ? &rd->kcl_prism_x[t->prism_idx] : NULL;
+        for (int a = 0; a < 3; a++) {
+            tp[a] = rp ? rd->kcl_pos_x[rp->pos_idx].pos[a]
+                       : t->v[a] << 4;
+            rel[a] = center[a] - tp[a];
+            pn[a] = rp ? rd->kcl_nrm_x[rp->dir_idx].n[a]
+                       : t->normal[a];
+            for (int e = 0; e < 3; e++)
+                en[e][a] = rp
+                    ? rd->kcl_nrm_x[e == 0 ? rp->edge_a :
+                                    e == 1 ? rp->edge_b
+                                           : rp->edge_c].n[a]
+                    : t->edge_normal[e][a];
+        }
+        if (rp) third_off = (s32)rp->length;
+        s32 dot = dot12(rel, en[2]);
+        if (dot < -radius_x) continue;
+        s32 third_dist = dot - third_off;
+        if (third_dist >= radius_x) continue;
+        s32 first_dist = dot12(rel, en[0]);
+        if (first_dist >= radius_x) continue;
+        s32 second_dist = dot12(rel, en[1]);
+        if (second_dist >= radius_x) continue;
+        s32 plane_dist = dot12(rel, pn);
+        s32 pen = radius_x - plane_dist;
+        if (pen < 0 || pen > 0x1e000) continue;
+        s32 offset[3];
+        for (int a = 0; a < 3; a++)
+            offset[a] = -mul12(plane_dist, pn[a]);
+        int value = 1;
+        s64 remaining_sq = 0;
+        /* maior distancia de borda decide o caso (la/lb/lc) */
+        int which = 0; /* 0 first, 1 second, 2 third */
+        if (first_dist > second_dist) {
+            if (first_dist <= third_dist) which = 2;
+        } else {
+            which = second_dist > third_dist ? 1 : 2;
+        }
+        s32 edge_dist[3] = { first_dist, second_dist, third_dist };
+        if (edge_dist[which] > 0) {
+            if (plane_dist < 0) {
+                s32 prev_rel[3];
+                for (int a = 0; a < 3; a++)
+                    prev_rel[a] = prev_center[a] - tp[a];
+                if (dot12(prev_rel, pn) < 0) continue;
+                s32 lim = which == 2 ? third_off : 0;
+                if (dot12(prev_rel, en[which]) > lim) continue;
+            }
+            int o1 = (which + 1) % 3, o2 = (which + 2) % 3;
+            /* ordem do DS: compara as outras duas bordas */
+            int hi = edge_dist[o1] > edge_dist[o2] ? o1 : o2;
+            int lo = hi == o1 ? o2 : o1;
+            s32 ndot = dot12(en[which], en[hi]);
+            if (mul12(ndot, edge_dist[which]) > edge_dist[hi]) {
+                /* caso borda (ld/le/lf) */
+                remaining_sq = (s64)radius_x * radius_x -
+                    (s64)edge_dist[which] * edge_dist[which];
+                if (en[which][1] > 0x424 || en[which][1] < -0x424)
+                    value = 0;
+                for (int a = 0; a < 3; a++)
+                    offset[a] += mul12(-edge_dist[which], en[which][a]);
+            } else {
+                /* caso canto (lg/lh/li): ComputeVec3FromDotProducts
+                 * (dot, dist_sv, dist_fv, en_fv, en_sv); fv/sv na
+                 * ordem ciclica (1,2),(2,3),(3,1) do DS */
+                (void)lo;
+                int fv = hi == (which + 1) % 3 ? which : hi;
+                int sv = fv == which ? hi : which;
+                s32 normals_dot = dot12(en[fv], en[sv]);
+                s32 first_w = fx_div12(
+                    mul12(normals_dot, edge_dist[sv]) -
+                        edge_dist[fv],
+                    mul12(normals_dot, normals_dot) - 0x1000);
+                s32 second_w = edge_dist[sv] -
+                               mul12(first_w, normals_dot);
+                s32 vec[3];
+                for (int a = 0; a < 3; a++)
+                    vec[a] = mul12(first_w, en[fv][a]) +
+                             mul12(second_w, en[sv][a]);
+                remaining_sq = (s64)radius_x * radius_x -
+                    ((s64)vec[0] * vec[0] + (s64)vec[1] * vec[1] +
+                     (s64)vec[2] * vec[2]);
+                if (remaining_sq <= 0) continue;
+                for (int a = 0; a < 3; a++) offset[a] -= vec[a];
+                value = 0;
+            }
+            pen = (s32)isqrt64(remaining_sq) - plane_dist;
+            if (pen < 0) continue;
+        } else {
+            /* lm: projecao dentro do prisma */
+            if (plane_dist < 0) {
+                s32 prev_rel[3];
+                for (int a = 0; a < 3; a++)
+                    prev_rel[a] = prev_center[a] - tp[a];
+                if (dot12(prev_rel, pn) < 0) {
+                    if (dot12(prev_rel, en[0]) > 0) continue;
+                    if (dot12(prev_rel, en[1]) > 0) continue;
+                    if (dot12(prev_rel, en[2]) > third_off)
+                        continue;
+                }
+            }
+            value = 0;
+        }
+        int kind = (t->attr >> 8) & 0x1f;
+        u32 tri_bits = (kind < 32) ? (1u << kind) : 0;
+        tri_bits |= 1u << (((t->attr & 0xc) >> 2) + 0x1a);
+        tri_bits |= (u32)(t->attr & 2) << 0x17;
+        /* prev atras do plano / afastando: sem hit (queryFlags
+         * 0x3b), mas parede com value registra maxXZ p/ pointMotion */
+        {
+            s32 prev_rel[3], move[3];
+            for (int a = 0; a < 3; a++) {
+                prev_rel[a] = prev_center[a] - tp[a];
+                move[a] = center[a] - prev_center[a];
+            }
+            int reject = 0;
+            if (dot12(prev_rel, pn) < 0) reject = 1;
+            else if (dot12(move, pn) > 0x333) reject = 1;
+            if (reject) {
+                if (value && (tri_bits & 0x214300u)) {
+                    s32 rx = (s32)(((s64)pen * pn[0]) >> 2);
+                    s32 rz = (s32)(((s64)pen * pn[2]) >> 2);
+                    if (rx > max_xz[0]) max_xz[0] = rx;
+                    else if (rx < min_xz[0]) min_xz[0] = rx;
+                    if (rz > max_xz[2]) max_xz[2] = rz;
+                    else if (rz < min_xz[2]) min_xz[2] = rz;
+                }
+                continue;
+            }
+        }
+        if (offset[1] < lowest[1]) {
+            lowest[0] = offset[0]; lowest[1] = offset[1];
+            lowest[2] = offset[2];
+        }
+        s32 off[3];
+        for (int a = 0; a < 3; a++)
+            off[a] = (s32)(((s64)pen * pn[a]) >> 2);
+        if (tri_bits & 0x1e34efu) {
+            for (int a = 0; a < 3; a++) {
+                if (off[a] > first_max[a]) first_max[a] = off[a];
+                else if (off[a] < first_min[a]) first_min[a] = off[a];
+            }
+            if (pen >= deepest_g) {
+                deepest_g = pen;
+                for (int a = 0; a < 3; a++)
+                    h->normal[a] = pn[a] / 4096.0f;
+            }
+        } else if (tri_bits & 0x214300u) {
+            if (tri_bits & 0x10000u) {
+                for (int a = 0; a < 3; a++) {
+                    if (off[a] > extra_max[a]) extra_max[a] = off[a];
+                    else if (off[a] < extra_min[a])
+                        extra_min[a] = off[a];
+                }
+            } else {
+                for (int a = 0; a < 3; a++) {
+                    if (off[a] > second_max[a]) second_max[a] = off[a];
+                    else if (off[a] < second_min[a])
+                        second_min[a] = off[a];
+                }
+            }
+            if (pen >= deepest_w) {
+                deepest_w = pen;
+                for (int a = 0; a < 3; a++)
+                    h->second_normal[a] = pn[a] / 4096.0f;
+            }
+            if (off[0] > max_xz[0]) max_xz[0] = off[0];
+            else if (off[0] < min_xz[0]) min_xz[0] = off[0];
+            if (off[2] > max_xz[2]) max_xz[2] = off[2];
+            else if (off[2] < min_xz[2]) min_xz[2] = off[2];
+        }
+        hit_bits_all |= tri_bits;
+        h->any = 1;
+        if (h->hit_count == 16) h->hit_count--;
+        h->hit_bits[h->hit_count] = tri_bits;
+        h->hit_value[h->hit_count] = t->attr;
+        h->hit_count++;
+    }
+    if (!h->any) return;
+    h->bits = hit_bits_all;
+    for (int a = 0; a < 3; a++) h->lowest[a] = lowest[a] / 65536.0f;
+    s32 off[3];
+    off[1] = (first_max[1] > second_max[1] ? first_max[1]
+                                           : second_max[1]) +
+             (first_min[1] < second_min[1] ? first_min[1]
+                                           : second_min[1]);
+    if (hit_bits_all & 0x10000u) {
+        int merge_extra = 1;
+        if ((hit_bits_all & 0x1e34efu) && !(hit_bits_all & 0x400u) &&
+            !(hit_bits_all & 0x800u)) {
+            s32 lx = lowest[0] >> 4, ly = lowest[1] >> 4,
+                lz = lowest[2] >> 4;
+            if ((s64)ly * ly < (s64)lx * lx + (s64)lz * lz) {
+                off[1] = 0;
+                h->bits &= 0xffe1cb10u;
+                h->normal[0] = h->normal[1] = h->normal[2] = 0.0f;
+            } else {
+                h->bits &= ~0x10000u;
+                merge_extra = 0;
+            }
+        } else {
+            h->bits &= ~0x10000u;
+        }
+        if (merge_extra) {
+            if (extra_max[1] > off[1]) off[1] = extra_max[1];
+            if (extra_max[0] > second_max[0])
+                second_max[0] = extra_max[0];
+            if (extra_min[0] < second_min[0])
+                second_min[0] = extra_min[0];
+            if (extra_max[2] > second_max[2])
+                second_max[2] = extra_max[2];
+            if (extra_min[2] < second_min[2])
+                second_min[2] = extra_min[2];
+        }
+    }
+    off[0] = (first_max[0] > second_max[0] ? first_max[0]
+                                           : second_max[0]) +
+             (first_min[0] < second_min[0] ? first_min[0]
+                                           : second_min[0]);
+    off[2] = (first_max[2] > second_max[2] ? first_max[2]
+                                           : second_max[2]) +
+             (first_min[2] < second_min[2] ? first_min[2]
+                                           : second_min[2]);
+    for (int a = 0; a < 3; a++)
+        h->push[a] = (off[a] >> 10) / 65536.0f;
+    /* pointMotion (forward = mTurnedForward fx12) */
+    if (hit_bits_all & 0x214300u) {
+        s32 mx = max_xz[0] + min_xz[0];
+        s32 mz = max_xz[2] + min_xz[2];
+        s32 snx = FX(h->second_normal[0]);
+        s32 snz = FX(h->second_normal[2]);
+        s64 cross = (s64)mx * snz - (s64)mz * snx;
+        if (cross < -16 || cross > 16) {
+            s32 fx_ = k->turned_fwd[0], fz_ = k->turned_fwd[2];
+            s32 pmx = mx - mul12(mul12(mx, fx_), fx_);
+            s32 pmz = mz - mul12(mul12(mz, fz_), fz_);
+            s32 relx = first_max[0] + first_min[0];
+            s32 relz = first_max[2] + first_min[2];
+            if ((s64)pmx * relx + (s64)pmz * relz >= 0) {
+                s64 len_sq = (s64)pmx * pmx + (s64)pmz * pmz;
+                if (len_sq >= 16) {
+                    s64 len = isqrt64(len_sq);
+                    /* Vec3Normalize: unitario fx12 */
+                    pmx = (s32)(((s64)pmx << 12) / len);
+                    pmz = (s32)(((s64)pmz << 12) / len);
+                }
+                h->point_motion[0] =
+                    mul12(pmx, radius_x >> 5) / 65536.0f;
+                h->point_motion[2] =
+                    mul12(pmz, radius_x >> 5) / 65536.0f;
+            }
+        }
+    }
+}
+
+static fx32 angle_wrap(fx32 a)
+{
+    while (a > 12868) a -= 25736;
+    while (a < -12868) a += 25736;
+    return a;
+}
+
+
+/* ---- Fisica 1:1 (fase 3) ------------------------------------------
+ * Constantes da decompilacao mkds-main + kartphysicalparam.bin da ROM
+ * (linha escolhida em Race.param_row; padrao 0). Conversao mundo->
+ * modelo: velocidades/aceleracoes fx32 >> 4; fatores 0x1000=1.0
+ * intactos; angulos u16/volta -> rad. Fontes:
+ *  - curva de aceleracao 2 trechos, freio -0x19a, A+B x0xfae, coast
+ *    mForwardSpeedFactor, re 0x3000: ITCM/kart_motion.c
+ *  - limite x1,300 no boost, piso do painel 0x8800, queda do limite
+ *    x0xf37, corte absoluto 0xd000: ITCM/kart_speed.c
+ *  - cilindrada 50/100/150cc = x0xb33/x0xd9a/x1,0 no limite:
+ *    Main/Kart/kart_reset.c
+ *  - giro: mTurnRate -0x96*razao, ease x0x666, penalidade de curva:
+ *    ITCM/kart_motion.c (turning)
+ *  - drift: pulinho vy 0x21a2, entra ao pousar >0,55x base, mantem
+ *    >=0,5x base, carga por toques alternados fora/dentro com
+ *    intervalo minimo de 10 frames, mini-turbo = mMiniTurboFrames:
+ *    Main/Kart/kart_drift.c + kart_participant_record.c
+ *  - offroad: grupo de superficie -> mSurfaceSpeedLimitFactors +
+ *    ease mSurfaceTurnedForwardEaseFactors: ITCM/kart_ground_contact.c
+ *  - gravidade -0x2b9, queda max. -0x6000: ITCM/kart_gravity.c
+ * Aproximacoes restantes: penalidade de curva como reducao de limite
+ * (ate 12%), taxas de drift derivadas de mDriftTurnRate, IA propria. */
+static const KartParams default_params = {
+    FX(0.50f), FX(0.4688f), 15, 6, FX(0.70f),
+    17, 6, FX(0.75f), FX(0.984f),
+    FX(0.0316f), FX(0.0211f), FX(0.0230f),
+    0, 45, 0,
+    { FX(0.855f), FX(0.855f), FX(0.24f), FX(0.18f), FX(0.12f), FX(0.05f),
+      FX(0.855f), FX(0.855f), FX(0.855f), FX(0.855f), FX(0.855f), FX(0.855f) },
+    { FX_ONE, FX(0.10f), FX(0.70f), FX(0.50f), FX(0.30f), FX_ONE,
+      FX(0.90f), FX(0.10f), FX_ONE, FX_ONE, FX_ONE, FX_ONE }
+};
+
+/* kind: 0 bot (IA/rubber-band), 1 jogador, 2 staff ghost. O ghost
+ * e' um humano gravado: fisica de jogador (pulinho, carga de
+ * mini-turbo por bordas, sem rubber-band), mas sem poluir os
+ * contadores de score do jogador. Antes ele entrava como bot:
+ * limite rubber-banded contra o jogador, drift sem pulinho e
+ * carga de mini-turbo impossivel (steer_pressed nunca setado). */
+#define KART_BOT 0
+#define KART_PLAYER 1
+#define KART_GHOST 2
+/* Avanco de checkpoint (ver comentario no corpo); separado p/
+ * tambem rodar durante o voo do canhao (fase 10D). */
+static void checkpoint_advance(Race *race, RaceKart *k,
+                               fx32 prev_x, fx32 prev_z)
+{
+    const RaceData *rd = race->data;
+/* Checkpoint (fase 5): antes so avancava cruzando o SEGMENTO
+ * exato do proximo CPOI. Cortar a curva por fora das pontas,
+ * ser empurrado pela parede ou respawnar fazia o checkpoint
+ * travar p/ sempre: o progresso congelava e a posicao despencava
+ * p/ 8o mesmo andando na frente (video: 1o->8o, 2o->8o).
+ * Agora avanca tambem ao passar do PLANO do checkpoint (direcao
+ * centro anterior -> centro atual) dentro de uma faixa lateral
+ * larga (segmento/2 + 10) e perto do centro (<50 unid.: nao
+ * dispara na outra alca da Figure-8). Ate 3 avancos/frame p/
+ * recuperar checkpoint perdido sem contar volta fantasma. */
+if (rd->cpoi_count <= 0) return;
+for (int adv = 0; adv < 3; adv++) {
+    const RaceCheckpoint *c = &rd->cpoi[k->checkpoint];
+    const RaceCheckpoint *pv =
+        &rd->cpoi[(k->checkpoint + rd->cpoi_count - 1) %
+                  rd->cpoi_count];
+    float cx = FXF(c->x1 + c->x2) * 0.5f;
+    float cz = FXF(c->z1 + c->z2) * 0.5f;
+    float px2 = FXF(pv->x1 + pv->x2) * 0.5f;
+    float pz2 = FXF(pv->z1 + pv->z2) * 0.5f;
+    float dirx = cx - px2, dirz = cz - pz2;
+    float dirlen = sqrtf(dirx * dirx + dirz * dirz);
+    if (dirlen < 0.001f) break;
+    dirx /= dirlen; dirz /= dirlen;
+    float relx = FXF(k->pos[0]) - cx, relz = FXF(k->pos[2]) - cz;
+    float along = relx * dirx + relz * dirz;
+    float lateral = relx * -dirz + relz * dirx;
+    if (lateral < 0.0f) lateral = -lateral;
+    float seg_half = 0.5f * sqrtf(FXF(c->x2 - c->x1) * FXF(c->x2 - c->x1) +
+                                  FXF(c->z2 - c->z1) * FXF(c->z2 - c->z1));
+    int crossed = 0;
+    if (adv == 0) {
+        /* cruzamento exato do segmento neste frame */
+        float d1x = FXF(k->pos[0] - prev_x), d1z = FXF(k->pos[2] - prev_z);
+        float d2x = FXF(c->x2 - c->x1), d2z = FXF(c->z2 - c->z1);
+        float den = d1x * d2z - d1z * d2x;
+        if (den != 0.0f) {
+            float tt = (FXF(c->x1 - prev_x) * d2z -
+                        FXF(c->z1 - prev_z) * d2x) / den;
+            float uu = (FXF(c->x1 - prev_x) * d1z -
+                        FXF(c->z1 - prev_z) * d1x) / den;
+            crossed = tt >= 0.0f && tt <= 1.0f &&
+                      uu >= 0.0f && uu <= 1.0f;
+        }
+    }
+    if (!crossed &&
+        !(along > 0.0f && along < 45.0f &&
+          lateral < seg_half + 10.0f &&
+          relx * relx + relz * relz < 50.0f * 50.0f))
+        break;
+    if (k->checkpoint == 0) {
+        k->lap++;
+        if (k->lap > race->laps && !k->finished) {
+            k->finished = 1;
+            k->finish_frame = race->frame;
+        }
+    }
+    /* Fase 16: CPOI tambem tem ramo alternativo apos o fim da
+     * rota principal (t05 cp39-42, t14 cp47-50, t27 cp32-36).
+     * O ultimo checkpoint da rota principal tem fwd_link==0 no
+     * CPOIX: dali volta p/ o cp0, nao entra no ramo (bots
+     * fechavam a volta fisicamente e o cp travava no ramo). */
+    if (rd->cpoi_x && k->checkpoint != 0 &&
+        rd->cpoi_x[k->checkpoint].fwd_link == 0)
+        k->checkpoint = 0;
+    else
+        k->checkpoint = (k->checkpoint + 1) % rd->cpoi_count;
+}
+}
+
+
+/* ---- D2: respawn fiel (StartKartRespawnWait/AdvanceKartRespawn-
+ * Wait/ResetKartToRespawnPoint) ---- */
+static void respawn_start(Race *race, RaceKart *k, int kind,
+                          int variant)
+{
+    const RaceData *rd = race->data;
+    if (k->respawn_fall) return;
+    if (rd->cpoi_x && rd->cpoi_count > 0) {
+        int cur = (k->checkpoint + rd->cpoi_count - 1) %
+                  rd->cpoi_count;
+        k->respawn_slot = rd->cpoi_x[cur].respawn_slot;
+    } else {
+        k->respawn_slot = -1;
+    }
+    k->respawn_wait = 0;
+    k->respawn_fall = 1;
+    k->boost_timer = 0; k->boost_is_item = 0;
+    if (kind == 10) {
+        k->respawn_slow_stop = 1;
+    } else if (kind == 11) {
+        /* velocityScale encolhe x0xe66/f ate 0x666 (0x19a agua) */
+        k->respawn_vel_scale = k->vel_scale;
+        if (variant <= 1) k->respawn_water = 1;
+    } else {
+        k->respawn_vel_scale = FX_ONE; /* y<0: sem shrink */
+    }
+}
+static void respawn_drop(Race *race, RaceKart *k)
+{
+    const RaceData *rd = race->data;
+    int idx = -1;
+    if (rd->ktpj_x)
+        for (int i = 0; i < rd->ktpj_count; i++)
+            if (rd->ktpj_x[i].slot == k->respawn_slot) idx = i;
+    if (idx >= 0) {
+        k->pos[0] = rd->ktpj[idx].pos[0];
+        k->pos[1] = rd->ktpj[idx].pos[1] + FX(2.5f); /* +0x28000 */
+        k->pos[2] = rd->ktpj[idx].pos[2];
+        k->yaw = k->move_yaw = angle_wrap((fx32)(
+            ((s64)(rd->ktpj[idx].radius + FX(180.0f)) * 25736) /
+            1474560));
+    } else {
+        k->pos[0] = rd->spawn[0];
+        k->pos[1] = rd->spawn[1] + FX(2.5f);
+        k->pos[2] = rd->spawn[2];
+        k->yaw = k->move_yaw = angle_wrap((fx32)(
+            ((s64)(rd->spawn_yaw_deg + FX(180.0f)) * 25736) /
+            1474560));
+    }
+    /* ResetKart + ResetKartAndSetPos */
+    k->speed = 0; k->speed_x = 0;
+    k->vel[0] = k->vel[1] = k->vel[2] = 0;
+    k->vel_len = 0; k->vel_len_x = 0;
+    k->speed_limit = 3328; k->speed_limit_x = 0xd000;
+    k->drifting = 0; k->hopping = 0; k->drift_armed = 0;
+    k->drift_charge = 0; k->hop_dir = 0;
+    k->turn_angle = 0; k->turn_angle_x = 0;
+    k->turn_rate_state = 0; k->turn_rate_x = 0;
+    k->turn_goal = 0; k->turn_goal_x = 0;
+    k->drift_angle_rate = 0; k->drift_rate_x = 0;
+    k->heading_rate = 0; k->heading_rate_x = 0;
+    k->turn_ratio = 0;
+    k->boost_timer = 0; k->boost_is_item = 0; k->boost_floor = 0;
+    k->surf_factor_state = FX_ONE; k->ease_factor = FX_ONE;
+    k->ground_factor = FX_ONE; k->hit_factor = FX_ONE;
+    k->surface_group = -1; k->surface_kind = 0;
+    k->airborne = 1; k->air_frames = 0; k->air_tilt_angle = 0;
+    k->ground_y = k->pos[1];
+    k->pull_speed = 0; k->attractor_on = 0;
+    k->jump_limit = 0;
+    for (int a = 0; a < 3; a++) {
+        k->push_vel[a] = 0; k->point_motion[a] = 0;
+        k->hit_vel[a] = 0; k->hit_vel_prev[a] = 0;
+        k->hit_vel_prev2[a] = 0;
+    }
+    k->ground_normal[0] = 0; k->ground_normal[1] = FX_ONE;
+    k->ground_normal[2] = 0;
+    k->eased_fwd[0] = -fx_sin(k->yaw); k->eased_fwd[1] = 0;
+    k->eased_fwd[2] = -fx_cos(k->yaw);
+    k->ds_init = 0;
+    ds_state_init(k);
+    k->respawn_landing = 1;
+    k->sink_frames = 0;
+    k->heading_x = wrap_units(rad_to_units(k->yaw));
+    k->ds12_sync = 1;
+}
+
+static void kart_physics(Race *race, RaceKart *k, const RaceInput2 *in,
+                         int kind)
+{
+    const RaceData *rd = race->data;
+    int is_player = kind == KART_PLAYER;
+    int human = kind != KART_BOT;
+    int prow = k->param_row >= 0 ? k->param_row : race->param_row;
+    const KartParams *par = (rd->params && prow >= 0 &&
+                             prow < rd->param_count)
+                            ? &rd->params[prow] : &default_params;
+    /* params crus fx12 mundo (GHO1); sem trailer, deriva dos
+     * truncados (<<4) p/ o caminho preciso nao quebrar asset
+     * antigo -- so' perde a fracao que o asset nao tem */
+    KartParamsX par_x_fallback;
+    const KartParamsX *par_x;
+    if (rd->params_x && prow >= 0 && prow < rd->param_x_count) {
+        par_x = &rd->params_x[prow];
+    } else {
+        par_x_fallback.radius = par->radius << 4;
+        par_x_fallback.up_extra = 0; par_x_fallback.behind = 0;
+        par_x_fallback.base_speed = par->base_speed << 4;
+        par_x_fallback.accel = par->accel << 4;
+        par_x_fallback.end_accel = par->end_accel << 4;
+        par_x_fallback.drift_accel = par->drift_accel << 4;
+        par_x_fallback.drift_end_accel = par->drift_end_accel << 4;
+        par_x_fallback.turn_rate = rad_to_units(par->turn_rate);
+        par_x_fallback.drift_turn_rate =
+            rad_to_units(par->drift_turn_rate);
+        par_x_fallback.turn_step = rad_to_units(par->turn_step);
+        par_x = &par_x_fallback;
+    }
+    RaceInput2 in_masked;
+    if (DS12_RESPAWN && (k->respawn_fall || k->respawn_landing)) {
+        /* mascara DS: espera = sem A/direcao/R; drop = so A */
+        in_masked = *in;
+        in_masked.steer = 0; in_masked.steer_pressed = 0;
+        in_masked.tilt = 0; in_masked.brake = 0;
+        in_masked.drift = 0; in_masked.item_use = 0;
+        if (k->respawn_fall) in_masked.accel = 0;
+        in = &in_masked;
+    }
+    fx32 steer = fx_clamp(in->steer, -FX_ONE, FX_ONE);
+    k->events = 0;
+    if (!k->ds_init) ds_state_init(k);
+    ds12_sync_in(k);
+    if (DS13_SUBPIXEL) ds13_sync_in(k);
+    /* teleporte externo (teste/respawn de outra frente): reancora
+     * o centro de colisao anterior na posicao atual */
+    if (fx_abs(k->pos[0] - k->draw_pos[0]) > FX(30.0f) ||
+        fx_abs(k->pos[2] - k->draw_pos[2]) > FX(30.0f)) {
+        for (int a = 0; a < 3; a++) {
+            k->draw_pos[a] = k->pos[a];
+            k->prev_pos[a] = k->pos[a];
+        }
+    }
+    /* fase 10D: canhao (AdvanceKartToKeyedPlacement) */
+    if (k->cannon && rd->ktpc_count > 0) {
+        const RacePlacement *pl = &rd->ktpc[0];
+        for (int i = 0; i < rd->ktpc_count; i++)
+            if (rd->ktpc[i].key == 0) { pl = &rd->ktpc[i]; break; }
+        float deg = FXF(pl->rot_deg[1]) * 0.01745329f;
+        float fwdx = sinf(deg), fwdz = cosf(deg);
+        float sidex = fwdz, sidez = -fwdx;
+        float tx = FXF(pl->pos[0]), ty = FXF(pl->pos[1]),
+              tz = FXF(pl->pos[2]);
+        float tokx = FXF(k->pos[0]) - tx, tokz = FXF(k->pos[2]) - tz;
+        float lat = sidex * tokx + sidez * tokz;
+        tx += sidex * lat; tz += sidez * lat;
+        float dx = tx - FXF(k->pos[0]), dy = ty - FXF(k->pos[1]),
+              dz = tz - FXF(k->pos[2]);
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        fx32 prev_x = k->pos[0], prev_z = k->pos[2];
+        if (dist < 0.001f || (dx * fwdx + dz * fwdz) / dist <= 0.0f) {
+            k->cannon = 0;
+            k->airborne = 1;
+            /* Fase 16: voo de canhao longo (t06 ~170f) estourava
+             * air_frames>150 e o pouso virava respawn p/ baixo da
+             * pista. O voo nao e' queda: zera o contador. */
+            k->air_frames = 0;
+        } else {
+            float spd = 1.875f; /* 0x1e000 mundo */
+            if (dist < 62.5f) {
+                float s2 = dist * 0x29 / 4096.0f + 1.25f;
+                if (s2 < spd) spd = s2;
+            }
+            float ux = dx / dist, uy = dy / dist, uz = dz / dist;
+            for (int a = 0; a < 3; a++) k->prev_pos[a] = k->pos[a];
+            k->pos[0] += FX(ux * spd);
+            k->pos[1] += FX(uy * spd);
+            k->pos[2] += FX(uz * spd);
+            k->vel[0] = FX(ux * spd); k->vel[1] = FX(uy * spd);
+            k->vel[2] = FX(uz * spd);
+            k->vel_len = FX(spd);
+            k->speed = FX(spd);
+            k->yaw = k->move_yaw = FX(atan2f(-ux, -uz));
+            k->eased_fwd[0] = FX(ux); k->eased_fwd[1] = FX(uy);
+            k->eased_fwd[2] = FX(uz);
+            k->airborne = 1;
+            k->air_frames++;
+            float gn[3] = { FXF(k->ground_normal[0]),
+                            FXF(k->ground_normal[1]),
+                            FXF(k->ground_normal[2]) };
+            ds_orientation(k, gn);
+            checkpoint_advance(race, k, prev_x, prev_z);
+            return;
+        }
+    }
+    /* UpdateKartPrevValuesAndClearFlags: prevPos + fila do bounce
+     * no INICIO do frame (o contato da colisao projeta mPrevHit-
+     * Velocity antes dela virar mPrevPrevHitVelocity) */
+    for (int a = 0; a < 3; a++) {
+        k->prev_pos[a] = k->pos[a];
+        k->prev_pos_x[a] = k->pos_x[a];
+    }
+#if DS11_HITQUEUE_START
+    for (int a = 0; a < 3; a++) {
+        k->hit_vel_prev2[a] = k->hit_vel_prev[a];
+        k->hit_vel_prev[a] = k->hit_vel[a];
+    }
+#endif
+#if DS16_TAP_GROUND
+    if (k->drifting && !k->airborne && k->drift_tap_timer < 1000)
+        k->drift_tap_timer++;
+#else
+    if (k->drift_tap_timer < 1000) k->drift_tap_timer++;
+#endif
+    if (k->coll_cooldown > 0) k->coll_cooldown--;
+
+    /* base por cilindrada (kart_reset.c: x0xb33 / x0xd9a / x1,0;
+     * InitKartPhysicalParams tambem ajusta mDriftTurnRate
+     * -0x28/-0x14 em 50/100cc) */
+    fx32 base = par->base_speed;
+    if (race->cc == 50) base = fx_mul(base, 0xb33);
+    else if (race->cc == 100) base = fx_mul(base, 0xd9a);
+    s32 base_x = par_x->base_speed;
+    if (race->cc == 50) base_x = mul12(base_x, 0xb33);
+    else if (race->cc == 100) base_x = mul12(base_x, 0xd9a);
+    s32 drift_turn_x = par_x->drift_turn_rate +
+                       (race->cc == 50 ? -0x28 :
+                        race->cc == 100 ? -0x14 : 0);
+
+    int group = k->surface_group;
+    if (group < 0 || group > 11) group = 0;
+#if !DS11_SPHERE
+    /* caminho antigo: fator de superficie + painel no motion.
+     * DS12_SURFACE_TIMING: RefreshKartSurface roda na colisao
+     * (fim do frame anterior), entao aqui nao refresca -- o
+     * limite usa o fator ja suavizado na colisao. */
+    if (!DS12_SURFACE_TIMING) {
+        fx32 surf_target = par->surf_factor[group];
+        if (surf_target < FX_ONE) {
+            fx32 cf = (k->char_row >= 0 && k->char_row < rd->char_count)
+                      ? rd->char_surf[k->char_row] : rd->char_surf_factor;
+#if DS16_SURF_CHAR_ROUND
+            surf_target = mul12r(surf_target, cf);
+#else
+            surf_target = fx_mul(surf_target, cf);
+#endif
+        }
+        if (k->surf_factor_state == 0) k->surf_factor_state = FX_ONE;
+        if (k->airborne) {
+        } else if (surf_target < k->surf_factor_state)
+#if DS15_SURF_EXACT
+            k->surf_factor_state +=
+                mul12r(surf_target - k->surf_factor_state, 1228);
+#else
+            k->surf_factor_state +=
+                fx_mul(surf_target - k->surf_factor_state, FX(0.30f));
+#endif
+        else
+            k->surf_factor_state = surf_target;
+#if DS16_BOOST_FLOOR
+        k->boost_floor = !k->airborne &&
+            (k->surface_kind == 18 || k->surface_kind == 19);
+#endif
+        if (!k->airborne && k->surface_kind != 12 &&
+#if DS15_PANEL_COLLISION
+            0 &&
+#endif
+#if DS15_PANEL_KIND
+            (k->surface_kind == 7 || k->surface_kind == 18 ||
+             k->surface_kind == 19) &&
+#else
+            (group == 8 || group == 11) &&
+#endif
+#if DS16_PANEL_TIMER60
+            1) {
+#else
+#if DS15_PANEL_ENTER
+            k->boost_timer < DS15_PANEL_THR) {
+#else
+            k->boost_timer < 60) {
+#endif
+#endif
+            k->boost_timer = DS15_PANEL_FRAMES;
+            k->boost_is_item = DS15_PANEL_NOITEM ? 0 : 1;
+#if !DS16_PANEL_NO_SPEEDFLOOR
+            if (k->surface_kind == 18 && k->speed < 2176)
+                k->speed = 2176;
+#endif
+            k->events |= RACE_EV_BOOST;
+        }
+    }
+#endif
+    if (k->surf_factor_state == 0) k->surf_factor_state = FX_ONE;
+
+    /* limite (UpdateKartSpeedLimitGoal): base x superficie x
+     * mSpeedLimitGroundFactor; boost x0x14cd (item parte da base
+     * cheia); jump pad sobrescreve; sobe na hora, cai x0xf37 */
+#if DS15_LIMIT_NOGF
+    fx32 gfactor = FX_ONE;
+#else
+    fx32 gfactor = DS11_TILT ? k->ground_factor : FX_ONE;
+#endif
+    if (gfactor <= 0) gfactor = FX_ONE;
+    fx32 limit_target = fx_mul(fx_mul(base, k->surf_factor_state),
+                               gfactor);
+    if (k->jump_limit > 0 && (k->airborne || DS11_ORDER))
+        limit_target = k->jump_limit;
+    if (kind == KART_BOT && k->ai_limit > 0)
+        limit_target = fx_mul(k->ai_limit >> 4, k->surf_factor_state);
+    limit_target = fx_mul(limit_target,
+                          items_speed_factor(&race->items,
+                                             (int)(k - race->karts)));
+    if (DS12_PARAMS) {
+        /* UpdateKartSpeedLimitGoal+UpdateKartSpeedLimit em fx12
+         * mundo, aninhamento exato da decompilacao:
+         * goal = mul(mul(base, surf), mul(ground, ahead=1)) */
+        s32 goal_x = mul12(mul12(base_x, k->surf_factor_state),
+                           mul12(gfactor, FX_ONE));
+        if (k->jump_limit > 0 && (k->airborne || DS11_ORDER))
+            goal_x = k->jump_limit << 4;
+        if (kind == KART_BOT && k->ai_limit > 0)
+            goal_x = mul12(k->ai_limit, k->surf_factor_state);
+        goal_x = mul12(goal_x, items_speed_factor(
+                                   &race->items,
+                                   (int)(k - race->karts)));
+        if (k->boost_timer > 0) {
+            s32 bl_x = k->boost_is_item
+                       ? mul12(base_x, 0x14cd)
+                       : mul12(goal_x, 0x14cd);
+            if (k->boost_floor && bl_x < 0x8800) bl_x = 0x8800;
+            if (bl_x > goal_x) goal_x = bl_x;
+        }
+        if (k->speed_limit_x > goal_x) {
+            k->speed_limit_x = mul12(k->speed_limit_x, 0xf37);
+            if (k->speed_limit_x < goal_x)
+                k->speed_limit_x = goal_x;
+        } else {
+            k->speed_limit_x = goal_x;
+        }
+        k->speed_limit = k->speed_limit_x >> 4;
+        limit_target = goal_x >> 4;
+    }
+    if (k->boost_timer > 0) {
+        fx32 bl = k->boost_is_item
+                  ? fx_mul(base, 0x14cd)
+                  : fx_mul(fx_mul(fx_mul(base, k->surf_factor_state),
+                                  gfactor), 0x14cd);
+        if (k->boost_floor && bl < 2176) bl = 2176; /* 0x8800>>4 */
+        if (bl > limit_target) limit_target = bl;
+#if !DS11_BOOSTDEC
+        k->boost_timer--;
+        if (k->boost_timer == 0) k->boost_is_item = 0;
+#endif
+    }
+    if (!DS12_PARAMS) {
+        if (limit_target >= k->speed_limit)
+            k->speed_limit = limit_target;
+        else
+            k->speed_limit = fx_mul(k->speed_limit, 0xf37);
+        if (k->speed_limit < limit_target)
+            k->speed_limit = limit_target;
+        k->speed_limit_x = k->speed_limit << 4;
+    }
+
+    /* UpdateKartForwardAndLengthRatio: mForward = cross(row0,
+     * groundNormal) no chao, row2 no ar; ratio vel/limite */
+    if (k->speed_limit > 0 && k->vel_len > k->speed_limit)
+        k->vel_len = k->speed_limit;
+#if DS15_RATIO_SPEED
+    fx32 ratio = k->speed_limit > 0
+                 ? fx_clamp(fx_div(fx_abs(k->speed), k->speed_limit),
+                            0, FX_ONE) : 0;
+#else
+    fx32 ratio = k->speed_limit > 0
+                 ? fx_clamp(fx_div(k->vel_len, k->speed_limit),
+                            0, FX_ONE) : 0;
+#endif
+    if (DS12_PARAMS && k->speed_limit_x > 0) {
+        /* FX_Div(velLen, limit); ratio>1 corta velLen no limite */
+        k->vel_len_x = k->vel_len << 4;
+        ratio = fx_div12(k->vel_len_x, k->speed_limit_x);
+        if (ratio > FX_ONE) {
+            ratio = FX_ONE;
+            k->vel_len_x = k->speed_limit_x;
+            k->vel_len = k->vel_len_x >> 4;
+        }
+        if (ratio < 0) ratio = 0;
+    }
+    if (DS11_TILT) {
+        if (!k->airborne) {
+            float r0[3] = { FXF(k->rot_row[0][0]), FXF(k->rot_row[0][1]),
+                            FXF(k->rot_row[0][2]) };
+            float gn[3] = { FXF(k->ground_normal[0]),
+                            FXF(k->ground_normal[1]),
+                            FXF(k->ground_normal[2]) };
+            float f[3];
+            v3_cross_f(r0, gn, f);
+            for (int a = 0; a < 3; a++) k->fwd[a] = FX(f[a]);
+        } else {
+            for (int a = 0; a < 3; a++) k->fwd[a] = k->rot_row[2][a];
+        }
+    }
+
+    /* ---- drift/pulinho (AdvanceKartDrift, no motion) ---- */
+    int drift_pressed = in->drift && !k->prev_drift;
+    k->prev_drift = in->drift;
+    if (k->spin_timer <= 0) {
+        int was_hopping = k->hopping;
+        if (human) {
+            /* arma drift em queda longa com R (mTurnDirection) */
+            if (k->air_frames >= 5 && !k->hopping && !k->drifting &&
+                k->airborne) {
+                if (in->drift) {
+                    if (k->hop_dir == 0 && steer != 0)
+                        k->hop_dir = steer > 0 ? 1 : -1;
+                    k->drift_armed = 1;
+                } else
+                    k->drift_armed = 0;
+            }
+            if (k->hopping && steer != 0 && k->hop_dir == 0)
+                k->hop_dir = steer > 0 ? 1 : -1;
+            /* pouso: drift nasce no motion seguinte a colisao */
+            if (!k->drifting && !k->airborne &&
+                (k->hopping || k->drift_armed)) {
+                if (DS11_DRIFTSTART && in->drift && k->hop_dir != 0 &&
+                    k->vel_len > fx_mul(base, 0x8cd)) {
+                    k->drifting = 1;
+                    k->drift_dir = k->hop_dir;
+                    k->drift_charge = 0; k->drift_frames = 0;
+                    k->drift_tap_timer = 10;
+                    k->drift_angle_rate = (fx32)(
+                        (((s64)k->vel_len << 4) * 0x1a >> 12)
+                        * 25736 >> 16);
+                    /* mDriftHeadingAnglePerFrame =
+                     * mul(mVelocityLength, 0x1a) em unidades */
+                    k->drift_rate_x = mul12(k->vel_len << 4, 0x1a);
+                    if (was_hopping) {
+                        if (DS13_TURNANGLE) {
+                            /* AdvanceKartDrift exato: angulo entre
+                             * mHopStartForward e row2 projetado no
+                             * plano do mHopStartUp, sinal do drift
+                             * (DS: mTurnAngle += turn*mTurnDirection;
+                             * nosso turn_angle = -mTurnAngle) */
+                            float up[3], fw[3], proj[3], cr[3];
+                            for (int a = 0; a < 3; a++) {
+                                up[a] = FXF(k->hop_start_up[a]);
+                                fw[a] = FXF(k->rot_row[2][a]);
+                            }
+                            float dot = v3_dot_f(up, fw);
+                            for (int a = 0; a < 3; a++)
+                                proj[a] = fw[a] - up[a] * dot;
+                            float pl = v3_len_f(proj);
+                            if (pl > 0.001f) {
+                                float hf[3];
+                                for (int a = 0; a < 3; a++) {
+                                    proj[a] /= pl;
+                                    hf[a] = FXF(k->hop_start_fwd[a]);
+                                }
+                                v3_cross_f(hf, proj, cr);
+                                float ang = atan2f(v3_len_f(cr),
+                                                   v3_dot_f(hf, proj));
+                                s32 units = (s32)(ang * 65536.0f /
+                                                  6.2831853f);
+                                k->turn_angle += k->drift_dir *
+                                                 units_to_rad(units);
+                            }
+                        } else {
+#if DS15_TURNANGLE_RESET
+                            k->turn_angle = fx_clamp(
+                                angle_wrap(k->yaw - k->hop_start_yaw),
+                                -4319, 4319);
+#else
+                            k->turn_angle += fx_clamp(
+                                angle_wrap(k->yaw - k->hop_start_yaw),
+                                -4319, 4319);
+#endif
+                        }
+                        if (k->turn_angle > 4319) k->turn_angle = 4319;
+                        if (k->turn_angle < -4319) k->turn_angle = -4319;
+                        k->turn_angle_x = rad_to_units(k->turn_angle);
+                    }
+                }
+                k->hopping = 0; k->drift_armed = 0;
+                if (!k->drifting) k->hop_dir = 0;
+            }
+        } else if (!k->drifting && !k->hopping && drift_pressed &&
+                   !k->airborne && steer != 0 &&
+                   k->vel_len > fx_mul(base, 0x8cd)) {
+            /* bot: drift direto do EPOI (sem pulinho) */
+            k->drifting = 1;
+            k->drift_dir = steer > 0 ? 1 : -1;
+            k->drift_charge = 0; k->drift_frames = 0;
+            k->drift_tap_timer = 10;
+            k->drift_angle_rate = (fx32)(
+                (((s64)k->vel_len << 4) * 0x1a >> 12) * 25736 >> 16);
+            k->drift_rate_x = mul12(k->vel_len << 4, 0x1a);
+        }
+        if (k->drifting) k->drift_frames++;
+        if (k->drifting) {
+            if (!in->drift || !in->accel || k->vel_len < base / 2 ||
+                (DS11_DRIFTEND_CONTACT && k->was_contact)) {
+                if (k->drift_charge >= 4 ||
+                    (kind == KART_BOT && k->ai_charge_won &&
+                     k->drift_frames >= F6_AI_DRIFT_CHARGE_FRAME)) {
+#if DS16_BOOST_TIMER_MAX
+                    if (par->mini_turbo_frames > k->boost_timer)
+                        k->boost_timer = par->mini_turbo_frames;
+#else
+                    k->boost_timer = par->mini_turbo_frames;
+                    k->boost_is_item = 0;
+#endif
+                    k->events |= RACE_EV_BOOST;
+                    if (is_player) race->score_mini_turbos++;
+                }
+                k->drifting = 0; k->drift_charge = 0;
+                k->ai_drift_dir = 0; k->ai_charge_won = 0;
+                k->drift_frames = 0; k->hop_dir = 0;
+            } else if (human && in->steer_pressed != 0 &&
+#if DS15_CHARGE_AIR
+                       k->drift_tap_timer >=
+#else
+                       !k->airborne && k->drift_tap_timer >=
+#endif
+#if DS15_TAP_GT10
+                       11 &&
+#else
+                       10 &&
+#endif
+                       k->drift_charge < 4) {
+                int want_out = (k->drift_charge % 2) == 0;
+                int pressed_out = (in->steer_pressed * k->drift_dir) < 0;
+                if (want_out == pressed_out) {
+                    k->drift_charge++;
+                    k->drift_tap_timer = 0;
+                    if (k->drift_charge >= 4)
+                        k->events |= RACE_EV_DRIFT_READY;
+                }
+            }
+        }
+        /* pulinho: borda do R no chao (cancela drift, como o DS) */
+        if (human && drift_pressed && !k->airborne && !k->hopping) {
+            k->hopping = 1; k->hop_dir = 0; k->hop_start_yaw = k->yaw;
+            for (int a = 0; a < 3; a++) {
+                k->hop_start_fwd[a] = k->rot_row[2][a];
+                k->hop_start_up[a] = k->rot_row[1][a];
+            }
+            k->drifting = 0; k->drift_charge = 0;
+            if (DS12_VERTICAL || DS15_GRAV_FRAC) {
+                k->vert_x += 0x21a2;
+                k->vel[1] = k->vert_x >> 4;
+            } else
+#if DS15_HOP_VEL_SET
+                k->vel[1] = 538;
+#else
+                k->vel[1] += 538; /* 0x21a2>>4 */
+#endif
+            k->events |= RACE_EV_HOP;
+        }
+    }
+
+    /* ---- giro (ApplyKartTurn + AdvanceKartTurnHeading) ---- */
+    if (DS12_HEADING) {
+        /* Giro exato em unidades u16/volta. Sinais nossos:
+         * dir/hop_dir/drift_dir +1 = esquerda (DS mTurnDirection
+         * e' o oposto); heading_x cresce p/ esquerda como o yaw.
+         * Goal zera todo frame (ResetKartTurnAndRadius). */
+        int dir = steer > 0 ? 1 : steer < 0 ? -1 : 0;
+        fx32 mag = fx_abs(steer); /* bot analogico; ghost digital */
+        if (k->airborne && !k->hopping && in->tilt != 0) {
+            k->air_tilt_angle += in->tilt > 0 ? 0x96 : -0x12c;
+            if (k->air_tilt_angle > 0x157c) k->air_tilt_angle = 0x157c;
+            if (k->air_tilt_angle < -0x157c)
+                k->air_tilt_angle = -0x157c;
+        }
+        k->turn_goal_x = 0;
+        if (k->spin_timer > 0) {
+            k->spin_timer--;
+            k->yaw += FX(0.25f);
+            k->speed = fx_mul(k->speed, FX(0.92f));
+            k->speed_x = k->speed << 4;
+            k->heading_x = wrap_units(rad_to_units(k->yaw));
+            k->turn_rate_x = 0;
+        } else if (k->swing_timer > 0) {
+            k->swing_timer--;
+            float ph = (120 - k->swing_timer) * 0.2618f;
+            float amp = 0.65f * k->swing_timer / 120.0f;
+            k->yaw = k->swing_base_yaw + FX(amp * sinf(ph));
+            k->speed = fx_mul(k->speed, FX(0.90f));
+            k->speed_x = k->speed << 4;
+            k->heading_x = wrap_units(rad_to_units(k->yaw));
+            k->turn_rate_x = 0;
+        } else if (k->hopping) {
+            /* HOP_STEER: heading -= mTurnDirection*0x168
+             * (sinal invertido na conversao), re inverte */
+            if (k->hop_dir)
+                k->heading_x += k->hop_dir * 0x168 *
+                                (k->speed_x < 0 ? -1 : 1);
+            /* AdvanceKartTurnHeading: goal 0, ease do rate */
+            if (k->turn_rate_x > -5 && k->turn_rate_x < 5)
+                k->turn_rate_x = 0;
+            else
+                k->turn_rate_x += mul12r(-k->turn_rate_x, 0x666);
+            k->heading_x += k->turn_rate_x;
+        } else {
+            int low_speed = !k->drifting && in->accel && in->brake &&
+                            k->boost_timer <= 0 && dir != 0 &&
+                            !k->airborne &&
+                            (k->vel_len << 4) < 0x1800;
+            if (low_speed) {
+                /* TryTurnKartAtLowSpeed: +-500 + turnAngle 375/f */
+                k->heading_x += dir * 500;
+                s32 tgt = dir * 11000;
+                if (k->turn_angle_x > 11000) {
+                    k->turn_angle_x -= 200;
+                    if (k->turn_angle_x < 11000)
+                        k->turn_angle_x = 11000;
+                } else if (k->turn_angle_x < -11000) {
+                    k->turn_angle_x += 200;
+                    if (k->turn_angle_x > -11000)
+                        k->turn_angle_x = -11000;
+                } else if (k->turn_angle_x != tgt) {
+                    k->turn_angle_x += dir * 375;
+                    if ((dir > 0 && k->turn_angle_x > tgt) ||
+                        (dir < 0 && k->turn_angle_x < tgt))
+                        k->turn_angle_x = tgt;
+                }
+            }
+            if (dir != 0) {
+                if (k->airborne) {
+                    if (!k->drifting)
+                        k->turn_goal_x = fx_mul(0x32 * dir, mag);
+                } else if (k->drifting) {
+                    s32 into = drift_turn_x + k->drift_rate_x;
+                    s32 neutral = into >> 1;
+                    s32 rate;
+                    if (dir == k->drift_dir)
+                        rate = neutral + fx_mul(into - neutral, mag);
+                    else
+                        rate = neutral +
+                               fx_mul(k->drift_rate_x - neutral, mag);
+                    k->turn_goal_x = k->drift_dir * rate;
+                } else {
+                    s32 rate = par_x->turn_rate;
+                    s32 fwd_mag = k->speed_x < 0 ? -k->speed_x
+                                                 : k->speed_x;
+                    if (fwd_mag < 0x2000)
+                        rate = ((rate + mul12(rate, fwd_mag >> 1))
+                                << 15) >> 16;
+                    int turn_sign = k->speed_x < 0 ? -1 : 1;
+                    rate = rate * turn_sign -
+                           mul12(0x96 * turn_sign, ratio);
+                    k->turn_goal_x = fx_mul(rate * dir, mag);
+                }
+                if (!k->airborne) {
+                    k->turn_ratio += fx_mul(steer, 0x666);
+                    k->turn_ratio = fx_clamp(k->turn_ratio,
+                                             -FX_ONE, FX_ONE);
+                }
+                if (!k->airborne &&
+                    (k->vel_len == 0 || low_speed))
+                    k->turn_goal_x = 0;
+            } else {
+                if (k->drifting)
+                    k->turn_goal_x = k->drift_dir *
+                        ((drift_turn_x + k->drift_rate_x) >> 1);
+                /* DecayValueToZero(mTurnRatio) */
+                k->turn_ratio = mul12(k->turn_ratio, 0xe6a);
+                if (fx_abs(k->turn_ratio) < 0x7b) k->turn_ratio = 0;
+            }
+            /* AdvanceKartDriftTurnAngle (drift no chao): turnAngle
+             * 375/f ate 11000 (200 de volta se passou) e decay do
+             * drift rate x0xf33 com piso 50 -- depois do goal */
+            if (k->drifting && !k->airborne) {
+                s32 tgt = k->drift_dir * 11000;
+                if (k->turn_angle_x > 11000) {
+                    k->turn_angle_x -= 200;
+                    if (k->turn_angle_x < 11000)
+                        k->turn_angle_x = 11000;
+                } else if (k->turn_angle_x < -11000) {
+                    k->turn_angle_x += 200;
+                    if (k->turn_angle_x > -11000)
+                        k->turn_angle_x = -11000;
+                } else if (k->turn_angle_x != tgt) {
+                    k->turn_angle_x += k->drift_dir * 375;
+                    if ((k->drift_dir > 0 &&
+                         k->turn_angle_x > tgt) ||
+                        (k->drift_dir < 0 &&
+                         k->turn_angle_x < tgt))
+                        k->turn_angle_x = tgt;
+                }
+                if (k->drift_rate_x <= 50)
+                    k->drift_rate_x = 50;
+                else
+                    k->drift_rate_x = mul12(k->drift_rate_x, 0xf33);
+            }
+            /* AdvanceKartTurnHeading: ease 0x666 arredondado */
+            if (k->turn_goal_x == 0 &&
+                k->turn_rate_x > -5 && k->turn_rate_x < 5)
+                k->turn_rate_x = 0;
+            else
+                k->turn_rate_x += mul12r(k->turn_goal_x -
+                                         k->turn_rate_x, 0x666);
+            k->heading_x += k->turn_rate_x;
+        }
+        ds12_sync_yaw(k);
+        k->turn_goal = units_to_rad(k->turn_goal_x);
+        k->turn_rate_state = units_to_rad(k->turn_rate_x);
+        k->drift_angle_rate = units_to_rad(k->drift_rate_x);
+        /* mTurnAngle volta pelo mTurnAngleStep (ForwardSpeed:
+         * no chao, sem drift/hop) */
+        if (!k->drifting && !k->airborne && !k->hopping) {
+            if (k->turn_angle_x > 0) {
+                k->turn_angle_x -= par_x->turn_step;
+                if (k->turn_angle_x < 0) k->turn_angle_x = 0;
+            } else if (k->turn_angle_x < 0) {
+                k->turn_angle_x += par_x->turn_step;
+                if (k->turn_angle_x > 0) k->turn_angle_x = 0;
+            }
+        }
+        k->turn_angle = units_to_rad(k->turn_angle_x);
+    } else {
+    if (!k->airborne && steer != 0) {
+        k->turn_ratio += fx_mul(steer, 0x666);
+        k->turn_ratio = fx_clamp(k->turn_ratio, -FX_ONE, FX_ONE);
+    } else if (steer == 0) {
+        k->turn_ratio = fx_mul(k->turn_ratio, 0xe6a);
+        if (fx_abs(k->turn_ratio) < 0x7b) k->turn_ratio = 0;
+    }
+    if (k->airborne && !k->hopping && in->tilt != 0) {
+        k->air_tilt_angle += in->tilt > 0 ? 0x96 : -0x12c;
+        if (k->air_tilt_angle > 0x157c) k->air_tilt_angle = 0x157c;
+        if (k->air_tilt_angle < -0x157c) k->air_tilt_angle = -0x157c;
+    }
+    if (k->spin_timer > 0) {
+        k->spin_timer--;
+        k->yaw += FX(0.25f);
+        k->speed = fx_mul(k->speed, FX(0.92f));
+    } else if (k->swing_timer > 0) {
+        k->swing_timer--;
+        float ph = (120 - k->swing_timer) * 0.2618f;
+        float amp = 0.65f * k->swing_timer / 120.0f;
+        k->yaw = k->swing_base_yaw + FX(amp * sinf(ph));
+        k->speed = fx_mul(k->speed, FX(0.90f));
+        k->turn_rate_state = 0; k->turn_goal = 0;
+    } else if (k->hopping &&
+               (!DS16_HOP_STEER_FRAMES ||
+                k->air_frames < DS16_HOP_STEER_FRAMES)) {
+        if (k->hop_dir) k->yaw += k->hop_dir * 141; /* 0x168 unid. */
+#if !DS15_HOPDIR0_NOYAW
+        else k->yaw += fx_mul(steer, 141);
+#endif
+#if DS16_HOP_EASE
+        k->turn_goal = 0;
+        if (fx_abs(k->turn_rate_state) < 2)
+            k->turn_rate_state = 0;
+        else
+            k->turn_rate_state +=
+                fx_mul(-k->turn_rate_state, 0x666);
+        k->yaw += k->turn_rate_state;
+#endif
+#if DS15_HOPEASE
+        /* AdvanceKartTurnHeading no hop: goal 0, ease do rate */
+        k->turn_goal = 0;
+        if (fx_abs(k->turn_rate_state) < 2)
+            k->turn_rate_state = 0;
+        else
+            k->turn_rate_state +=
+                fx_mul(-k->turn_rate_state, 0x666);
+        k->yaw += k->turn_rate_state;
+#else
+        k->turn_rate_state = 0;
+#endif
+    } else {
+#if DS15_GOALZERO
+        fx32 goal = 0; /* ResetKartTurnAndRadius: goal zera/f */
+#else
+        fx32 goal = k->turn_goal; /* persiste (goal DS) */
+#endif
+        if (k->drifting) {
+            if (k->airborne && DS11_ORDER) {
+#if DS16_AIRDRIFT_GOAL0
+                goal = 0;
+#endif
+                /* ApplyKartTurn no ar driftando: goal nao muda */
+            } else {
+#if DS15_DRIFTRATE_ORDER
+                if (!k->airborne) {
+                    if (k->drift_angle_rate <= 20)
+                        k->drift_angle_rate = 20;
+                    else
+                        k->drift_angle_rate =
+                            fx_mul(k->drift_angle_rate, 0xf33);
+                }
+#endif
+#if DS16_TURN_RATES_RAW
+                fx32 into_rate = units_to_rad(drift_turn_x) +
+#else
+                fx32 into_rate = par->drift_turn_rate +
+#endif
+                                 k->drift_angle_rate;
+                fx32 neutral = into_rate / 2;
+                fx32 mag = fx_abs(steer);
+                fx32 rate;
+                if ((steer * k->drift_dir) > 0)
+                    rate = neutral + fx_mul(into_rate - neutral, mag);
+                else if (steer != 0)
+                    rate = neutral +
+                           fx_mul(k->drift_angle_rate - neutral, mag);
+                else
+                    rate = neutral;
+                goal = k->drift_dir * rate;
+#if !DS15_DRIFTRATE_ORDER
+                if (!k->airborne) {
+                    if (k->drift_angle_rate <= 20)
+                        k->drift_angle_rate = 20;
+                    else
+                        k->drift_angle_rate =
+                            fx_mul(k->drift_angle_rate, 0xf33);
+                }
+#endif
+            }
+        } else if (steer != 0 && k->vel_len != 0) {
+#if DS16_TURN_RATES_RAW
+            fx32 rate = units_to_rad(par_x->turn_rate) -
+                        fx_mul(59, ratio);
+#else
+            fx32 rate = par->turn_rate - fx_mul(59, ratio); /* 0x96 */
+#endif
+            if (fx_abs(k->speed) < 512)
+                rate = fx_mul(rate, FX(0.5f) +
+                              fx_mul(fx_div(fx_abs(k->speed), 512),
+                                     FX(0.5f)));
+            if (k->speed < 0) rate = -rate;
+            goal = fx_mul(steer, rate);
+            if (k->airborne) goal = fx_mul(steer, 20); /* 0x32 unid. */
+        } else if (steer == 0) {
+            goal = 0;
+        }
+#if DS16_GOAL_VEL0
+        if (!k->drifting && steer != 0 && k->vel_len == 0)
+            goal = 0;
+#endif
+        if (!k->drifting && in->accel && in->brake && steer != 0 &&
+            k->vel_len < 384 && !k->airborne) {
+            /* TryTurnKartAtLowSpeed: heading +-500 unid/frame;
+             * goal nao e' reescrito nesse frame */
+            k->yaw += steer > 0 ? 196 : -196;
+#if DS16_LOWSPEED
+            goal = 0;
+            k->turn_goal = 0;
+            {
+                fx32 tgt = steer > 0 ? 4319 : -4319;
+                if (fx_abs(k->turn_angle) > 4319) {
+                    k->turn_angle += k->turn_angle > 0 ? -79 : 79;
+                    if (fx_abs(k->turn_angle) < 4319)
+                        k->turn_angle = tgt;
+                } else if (k->turn_angle != tgt) {
+                    k->turn_angle += steer > 0 ? 147 : -147;
+                    if ((steer > 0 && k->turn_angle > tgt) ||
+                        (steer < 0 && k->turn_angle < tgt))
+                        k->turn_angle = tgt;
+                }
+            }
+#endif
+        } else {
+            k->turn_goal = goal;
+        }
+        if (k->turn_goal == 0 && fx_abs(k->turn_rate_state) < 2)
+            k->turn_rate_state = 0;
+        else
+#if DS16_TURN_EASE_ROUND
+            k->turn_rate_state +=
+                mul12r(k->turn_goal - k->turn_rate_state, 0x666);
+#else
+            k->turn_rate_state +=
+                fx_mul(k->turn_goal - k->turn_rate_state, 0x666);
+#endif
+        k->yaw += k->turn_rate_state;
+    }
+    k->yaw = angle_wrap(k->yaw);
+    /* mTurnAngle: sobe 375/f no drift, volta pelo mTurnAngleStep */
+    if (k->drifting && !k->airborne) {
+        fx32 target = k->drift_dir * 4319;
+        if (fx_abs(k->turn_angle) > 4319) {
+            k->turn_angle += k->turn_angle > 0 ? -79 : 79;
+            if (fx_abs(k->turn_angle) < 4319) k->turn_angle = target;
+        } else if (k->turn_angle != target) {
+            k->turn_angle += k->drift_dir * 147;
+            if ((k->drift_dir > 0 && k->turn_angle > target) ||
+                (k->drift_dir < 0 && k->turn_angle < target))
+                k->turn_angle = target;
+        }
+    } else if (!k->drifting && !k->airborne && !k->hopping) {
+#if DS16_TURN_RATES_RAW
+        fx32 step_raw = units_to_rad(par_x->turn_step);
+        if (k->turn_angle > 0) {
+            k->turn_angle -= step_raw;
+            if (k->turn_angle < 0) k->turn_angle = 0;
+        } else if (k->turn_angle < 0) {
+            k->turn_angle += step_raw;
+            if (k->turn_angle > 0) k->turn_angle = 0;
+        }
+#else
+        if (k->turn_angle > 0) {
+            k->turn_angle -= par->turn_step;
+            if (k->turn_angle < 0) k->turn_angle = 0;
+        } else if (k->turn_angle < 0) {
+            k->turn_angle += par->turn_step;
+            if (k->turn_angle > 0) k->turn_angle = 0;
+        }
+#endif
+    }
+
+    }
+    /* ---- velocidade p/ frente (AdvanceKartForwardSpeedAndAngles)
+     * Boost decrementa aqui (AdvanceKartBoost): ultimo frame do
+     * timer acelera normal. A+B sem boost = braking x0xfae. */
+    s32 scaled_x = 0;
+    fx32 scaled = 0;
+    if (DS12_PARAMS) {
+        /* AdvanceKartForwardSpeedAndAngles em fx12 mundo:
+         * curva 2 trechos com FX_Div exato, re com mul arredondado,
+         * freio -0x19a, boost 0x1000, jump pad +0x1000, braking
+         * x0xfae, coast x mForwardSpeedFactor (ScaleKartForward-
+         * Speed no ByVelocity; aqui mesmo frame, antes do clamp,
+         * como no DS). */
+        int braking = in->accel && in->brake && k->boost_timer <= 0;
+        s32 accel_x;
+        if (k->drifting)
+            accel_x = par_x->drift_accel;
+        else if (k->speed_x < 0)
+            accel_x = par_x->accel + mul12r(-k->speed_x, 0x52);
+        else if (ratio < 0x800)
+            accel_x = par_x->accel;
+        else if (ratio > par->end_ratio)
+            accel_x = par_x->end_accel;
+        else {
+            s32 v = fx_div12(par_x->accel - par_x->end_accel,
+                             par->end_ratio - 0x800);
+            accel_x = par_x->accel - mul12(v, ratio - 0x800);
+        }
+        int boost_was = k->boost_timer > 0;
+        if (boost_was && DS11_BOOSTDEC) {
+            /* AdvanceKartBoost: timer-- ; zerou = acelera normal */
+            k->boost_timer--;
+            if (k->boost_timer > 0)
+                accel_x = 0x1000;
+            else
+                k->boost_is_item = 0;
+        } else if (boost_was) {
+            accel_x = 0x1000;
+        } else if (in->brake && !in->accel) {
+            accel_x = -0x19a;
+        }
+        if (k->jump_limit > 0 && (k->airborne || DS11_ORDER) &&
+            k->spin_timer <= 0) {
+            k->speed_x += 0x1000;
+        } else if (k->spin_timer > 0 || k->swing_timer > 0 ||
+                   k->airborne) {
+        } else if (braking) {
+            k->speed_x = mul12(k->speed_x, 0xfae);
+        } else if (in->accel || in->brake || boost_was) {
+            k->speed_x += accel_x;
+        } else {
+            k->speed_x = mul12(k->speed_x, par->coast);
+        }
+        if (DS12_RESPAWN && k->respawn_slow_stop)
+            k->speed_x = mul12(k->speed_x, 0xe66);
+        ds12_sync_speed(k);
+        /* LimitKartForwardSpeedAndGetScaled exato */
+        {
+            s32 hf = k->hit_factor > 0 ? k->hit_factor : FX_ONE;
+            s32 pull = k->pull_speed;
+            s32 value = k->speed_limit_x - pull;
+            if (in->brake && k->speed_x < 0 && value > 0x3000)
+                value = 0x3000;
+            s32 lim = pull + mul12(value, hf);
+            s32 mag = k->speed_x < 0 ? -k->speed_x : k->speed_x;
+            if (mag > lim) {
+                k->speed_x = k->speed_x < 0 ? -lim : lim;
+            } else if (mag <= mul12(0x19a, hf) &&
+                       !in->accel && !in->brake) {
+                k->speed_x = 0;
+            }
+            ds12_sync_speed(k);
+            scaled_x = mul12r(k->speed_x,
+                              FX_ONE - (k->pull_speed >> 3));
+            scaled = scaled_x >> 4;
+        }
+    } else {
+    {
+        int braking = in->accel && in->brake && k->boost_timer <= 0;
+        fx32 normal_accel;
+        if (k->drifting)
+            normal_accel = par->drift_accel;
+        else if (k->speed < 0)
+            normal_accel = par->accel + fx_mul(-k->speed, 0x52);
+        else if (ratio < FX(0.5f))
+            normal_accel = par->accel;
+        else if (ratio > par->end_ratio)
+            normal_accel = par->end_accel;
+        else {
+#if DS15_ACCELCURVE
+            /* formula DS12 (FX_Div) em unidades modelo */
+            fx32 v = fx_div(par->accel - par->end_accel,
+                            par->end_ratio - FX(0.5f));
+            normal_accel = par->accel -
+                           fx_mul(v, ratio - FX(0.5f));
+#else
+            fx32 t = fx_div(ratio - FX(0.5f),
+                            par->end_ratio - FX(0.5f));
+            normal_accel = par->accel +
+                           fx_mul(par->end_accel - par->accel, t);
+#endif
+        }
+        fx32 accel_val = normal_accel;
+        int boost_was = k->boost_timer > 0;
+        if (boost_was && DS11_BOOSTDEC) {
+            k->boost_timer--;
+            if (k->boost_timer > 0)
+                accel_val = 256; /* 0x1000>>4 */
+            else
+                k->boost_is_item = 0;
+        } else if (boost_was) {
+            accel_val = 256;
+        } else if (in->brake && !in->accel) {
+            accel_val = -26; /* 0x19a>>4 */
+        }
+        if (k->jump_limit > 0 && (k->airborne || DS11_ORDER) &&
+            k->spin_timer <= 0) {
+            k->speed += 256; /* KART_DRIVE_JUMP_PAD */
+        } else if (k->spin_timer > 0 || k->swing_timer > 0 ||
+                   k->airborne) {
+        } else if (braking) {
+            k->speed = fx_mul(k->speed, 0xfae);
+        } else if (in->accel || in->brake || boost_was) {
+            k->speed += accel_val;
+        } else {
+            k->speed = fx_mul(k->speed, par->coast);
+#if DS11_SLOPE
+            if (!k->airborne && fx_abs(k->eased_fwd[1]) > DS15_SLOPE_THR)
+                k->speed -= fx_mul(k->eased_fwd[1],
+                                   DS15_SLOPE_FACTOR);
+#endif
+        }
+    }
+#if DS15_SLOPE_ALWAYS
+    if (!k->airborne && fx_abs(k->eased_fwd[1]) > DS15_SLOPE_THR &&
+        in->accel)
+        k->speed -= fx_mul(k->eased_fwd[1], 26);
+#endif
+    /* LimitKartForwardSpeedAndGetScaled (no ByVelocity): clamp
+     * limite x mSpeedLimitHitFactor (+ pull do attractor) */
+    {
+        fx32 hf = k->hit_factor > 0 ? k->hit_factor : FX_ONE;
+        fx32 pull_model = k->pull_speed >> 4;
+        fx32 lim = pull_model +
+                   fx_mul(k->speed_limit - pull_model, hf);
+        if (in->brake && k->speed < 0 && lim > 768) lim = 768;
+        if (k->speed > lim) k->speed = lim;
+        if (k->speed < -lim) k->speed = -lim;
+        if (fx_abs(k->speed) <= fx_mul(26, hf) &&
+            !in->accel && !in->brake)
+            k->speed = 0;
+        scaled = (fx32)(((s64)k->speed *
+                         (FX_ONE - (k->pull_speed >> 3))) >> 12);
+    }
+    /* deflexao de heading do contato (mHeadingAnglePerFrame):
+     * decay x0xe66, zera abaixo de 0x14 unidades */
+    if (DS12_HEADING) {
+        if (k->heading_rate_x != 0) {
+            k->heading_rate_x = mul12(k->heading_rate_x, 0xe66);
+            if (k->heading_rate_x > -0x14 &&
+                k->heading_rate_x < 0x14)
+                k->heading_rate_x = 0;
+            k->heading_x += k->heading_rate_x;
+            ds12_sync_yaw(k);
+            k->heading_rate = units_to_rad(k->heading_rate_x);
+        }
+    } else if (k->heading_rate != 0) {
+        k->heading_rate = fx_mul(k->heading_rate, 0xe66);
+        if (fx_abs(k->heading_rate) < (DS16_HEADING_THR8 ? 8 : 5))
+            k->heading_rate = 0;
+        k->yaw = angle_wrap(k->yaw + k->heading_rate);
+    }
+
+    }
+    /* AdvanceKartRespawnWait (no ByVelocity): shrink da escala,
+     * 121o frame = drop no slot e retorna sem mover */
+    fx32 respawn_scale = FX_ONE;
+    if (DS12_RESPAWN && k->respawn_fall) {
+        if (k->respawn_slow_stop && !DS12_PARAMS)
+            k->speed = fx_mul(k->speed, 0xe66);
+        fx32 lim = k->respawn_water ? 0x19a : 0x666;
+        if (k->respawn_vel_scale > lim)
+            k->respawn_vel_scale =
+                mul12(k->respawn_vel_scale, 0xe66);
+        respawn_scale = k->respawn_vel_scale;
+        k->respawn_wait++;
+        if (k->respawn_wait > 120) {
+            if (is_player) race->score_respawns++;
+            respawn_drop(race, k);
+            return;
+        }
+    }
+    /* ---- construcao da velocidade (AdvanceKartByVelocity) ---- */
+    float tf[3];
+    if (DS11_TILT) {
+        float gn[3] = { FXF(k->ground_normal[0]),
+                        FXF(k->ground_normal[1]),
+                        FXF(k->ground_normal[2]) };
+        float gl = v3_len_f(gn);
+        if (gl < 0.5f) { gn[0] = 0; gn[1] = 1; gn[2] = 0; gl = 1; }
+        gn[0] /= gl; gn[1] /= gl; gn[2] /= gl;
+        float fw[3] = { FXF(k->fwd[0]), FXF(k->fwd[1]), FXF(k->fwd[2]) };
+        if (!k->airborne) {
+            /* turnedForward = forward girado pelo mTurnAngle em
+             * torno da normal do chao; painel kind19 gira +0x5d0
+             * em torno do row0 (boostMatrix) */
+            float ang = DS11_TURNEDVEL ? -FXF(k->turn_angle) : 0.0f;
+            float ca = cosf(ang), sa = sinf(ang), cr[3];
+            v3_cross_f(gn, fw, cr);
+            float d = v3_dot_f(gn, fw);
+            for (int a = 0; a < 3; a++)
+                tf[a] = fw[a] * ca + cr[a] * sa + gn[a] * d * (1 - ca);
+#if DS11_BOOSTROT
+            if (group == 11) {
+                float ax[3] = { FXF(k->rot_row[0][0]),
+                                FXF(k->rot_row[0][1]),
+                                FXF(k->rot_row[0][2]) };
+                float ba = 0x5d0 * 6.2831853f / 65536.0f;
+                float bca = cosf(ba), bsa = sinf(ba), bcr[3];
+                v3_cross_f(ax, tf, bcr);
+                float bd = v3_dot_f(ax, tf);
+                float in_tf[3] = { tf[0], tf[1], tf[2] };
+                for (int a = 0; a < 3; a++)
+                    tf[a] = in_tf[a] * bca + bcr[a] * bsa +
+                            ax[a] * bd * (1 - bca);
+            }
+#endif
+            float dot = v3_dot_f(gn, tf);
+            float tang[3] = { tf[0] - gn[0] * dot, tf[1] - gn[1] * dot,
+                              tf[2] - gn[2] * dot };
+            k->ground_factor = FX(v3_len_f(tang));
+        } else {
+            tf[0] = fw[0]; tf[1] = fw[1]; tf[2] = fw[2];
+            float dot = v3_dot_f(fw, gn);
+            k->ground_factor = dot < 0 ? FX_ONE - FX(dot) : FX_ONE;
+        }
+    } else {
+        float nx = FXF(k->ground_normal[0]);
+        float ny = FXF(k->ground_normal[1]);
+        float nz = FXF(k->ground_normal[2]);
+        float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (nl < 0.5f || k->airborne) { nx = 0; ny = 1; nz = 0; nl = 1; }
+        nx /= nl; ny /= nl; nz /= nl;
+        float fhx = -sinf(FXF(k->yaw)), fhz = -cosf(FXF(k->yaw));
+        float dot = fhx * nx + fhz * nz;
+        float fxv = fhx - nx * dot, fyv = -ny * dot, fzv = fhz - nz * dot;
+        float fl = sqrtf(fxv * fxv + fyv * fyv + fzv * fzv);
+        if (fl < 0.001f) { fxv = fhx; fyv = 0; fzv = fhz; fl = 1; }
+        fxv /= fl; fyv /= fl; fzv /= fl;
+        float ang = -FXF(k->turn_angle);
+        float ca = cosf(ang), sa = sinf(ang);
+        float cx = ny * fzv - nz * fyv;
+        float cy = nz * fxv - nx * fzv;
+        float cz = nx * fyv - ny * fxv;
+        float d = nx * fxv + ny * fyv + nz * fzv;
+        tf[0] = fxv * ca + cx * sa + nx * d * (1 - ca);
+        tf[1] = fyv * ca + cy * sa + ny * d * (1 - ca);
+        tf[2] = fzv * ca + cz * sa + nz * d * (1 - ca);
+    }
+    for (int a = 0; a < 3; a++) k->turned_fwd[a] = FX(tf[a]);
+    if (k->eased_fwd[0] == 0 && k->eased_fwd[2] == 0) {
+        k->eased_fwd[0] = FX(tf[0]); k->eased_fwd[1] = FX(tf[1]);
+        k->eased_fwd[2] = FX(tf[2]);
+    }
+#if DS15_EASED_AIR
+    if (1) {
+#else
+    if (!k->airborne || k->was_contact) {
+#endif
+        fx32 ease = DS12_SURFACE_TIMING ? k->ease_factor
+                                        : par->ease[group];
+        for (int a = 0; a < 3; a++)
+            k->eased_fwd[a] += fx_mul(FX(tf[a]) - k->eased_fwd[a], ease);
+        k->eased_fwd[1] = FX(tf[1]); /* Y direto, como o original */
+#if DS15_EASED_NORM
+        {
+            float ex = FXF(k->eased_fwd[0]), ey = FXF(k->eased_fwd[1]);
+            float ez = FXF(k->eased_fwd[2]);
+            float el = sqrtf(ex * ex + ey * ey + ez * ez);
+            if (el > 0.001f)
+                for (int a = 0; a < 3; a++)
+                    k->eased_fwd[a] = FX(FXF(k->eased_fwd[a]) / el);
+        }
+#endif
+    }
+    for (int a = 0; a < 3; a++)
+        k->signed_turned_fwd[a] = scaled >= 0 ? k->turned_fwd[a]
+                                              : -k->turned_fwd[a];
+    if (DS12_PARAMS) {
+        /* ReduceKartSpeedByTurnRatio: scaled>0x3000, sem drift,
+         * no chao */
+        if (!k->drifting && !k->airborne && scaled_x > 0x3000) {
+            s32 reduction = mul12(scaled_x, 0x1ec);
+            scaled_x -= mul12(reduction, fx_abs(k->turn_ratio));
+            scaled = scaled_x >> 4;
+        }
+    } else if (!k->drifting && !k->airborne && scaled > 768) {
+        fx32 reduction = fx_mul(scaled, 0x1ec);
+        scaled -= fx_mul(reduction, fx_abs(k->turn_ratio));
+    }
+    if (DS12_RESPAWN && k->respawn_landing &&
+        k->sink_frames <= 0x41) {
+        k->sink_frames++;
+        k->pos[1] -= 26; /* sink -0x19a mundo/f, sem gravidade */
+    } else if (!(DS12_RESPAWN && k->respawn_water)) {
+        if (DS12_VERTICAL || DS15_GRAV_FRAC) {
+            k->vert_x -= 0x2b9;
+            k->vel[1] = k->vert_x >> 4;
+        } else
+            k->vel[1] -= 44; /* gravidade 0x2b9>>4 */
+    }
+    fx32 vy = k->vel[1];
+#if !DS11_SPHERE
+    /* attractor antigo (no motion) */
+    if (!k->airborne && k->surface_kind == 17 && rd->obji_x) {
+        for (int i = 0; i < rd->obji_count; i++) {
+            if (rd->obji[i].id != 2) continue;
+            if (rd->obji_x[i].settings[0] != k->surface_variant)
+                continue;
+            int si = race->cc == 50 ? 1 : race->cc == 100 ? 2 : 3;
+            s32 limit = rd->obji_x[i].settings[si] * 150;
+            s32 step = 0x333;
+            if (kind == KART_BOT) { limit >>= 1; step >>= 1; }
+            float ox = FXF(rd->obji[i].pos[0] - k->pos[0]);
+            float oy = FXF(rd->obji[i].pos[1] - k->pos[1]);
+            float oz = FXF(rd->obji[i].pos[2] - k->pos[2]);
+            float nx = FXF(k->ground_normal[0]);
+            float ny = FXF(k->ground_normal[1]);
+            float nz = FXF(k->ground_normal[2]);
+            float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+            if (nl < 0.5f) { nx = 0; ny = 1; nz = 0; nl = 1; }
+            nx /= nl; ny /= nl; nz /= nl;
+            float dot = ox * nx + oy * ny + oz * nz;
+            ox -= nx * dot; oy -= ny * dot; oz -= nz * dot;
+            float ol = sqrtf(ox * ox + oy * oy + oz * oz);
+            if (ol > 0.001f) {
+                k->pull_dir[0] = FX(ox / ol);
+                k->pull_dir[1] = FX(oy / ol);
+                k->pull_dir[2] = FX(oz / ol);
+            }
+            k->pull_speed += step;
+            if (k->pull_speed > limit) k->pull_speed = limit;
+            break;
+        }
+    }
+    k->pull_speed = fx_mul(k->pull_speed, 0xf33);
+    if (k->pull_speed < 0x29 && k->pull_speed > -0x29)
+        k->pull_speed = 0;
+#endif
+    /* velocity = eased x scaled + push + prevPrevHit + pointMotion
+     * + attractor; y soma mVerticalSpeed */
+    fx32 vel_y_total;
+    s32 vel_y_total_x = 0; /* fase 13: idem em fx12 mundo */
+    if (DS13_SUBPIXEL) {
+        /* mVelocity fx12 mundo: mul12(eased, scaled mundo) +
+         * push/prevPrevHit/pointMotion (modelo<<4) + pull
+         * mul12(dir, pull_speed mundo). Legados = >>4. */
+        s32 scaled_w = DS12_PARAMS ? scaled_x : scaled << 4;
+        for (int a = 0; a < 3; a++)
+            k->vel_x[a] = mul12(k->eased_fwd[a], scaled_w) +
+                ((k->push_vel[a] + k->hit_vel_prev2[a] +
+                  k->point_motion[a]) << 4) +
+                mul12(k->pull_dir[a], k->pull_speed);
+        k->vel_x[1] += vy << 4;
+        if (DS11_TILT && k->vel_scale != FX_ONE)
+            for (int a = 0; a < 3; a++)
+                k->vel_x[a] = mul12(k->vel_x[a], k->vel_scale);
+        if (respawn_scale != FX_ONE)
+            for (int a = 0; a < 3; a++)
+                k->vel_x[a] = mul12(k->vel_x[a], respawn_scale);
+        if (k->airborne && k->air_frames > 5 &&
+            k->vel_x[1] < -0x6000)
+            k->vel_x[1] = -0x6000;
+        float vx = k->vel_x[0] / 65536.0f;
+        float vyv = k->vel_x[1] / 65536.0f;
+        float vz = k->vel_x[2] / 65536.0f;
+        float len = sqrtf(vx * vx + vyv * vyv + vz * vz);
+        if (len > 0.0001f) {
+            k->vel_dir[0] = FX(vx / len);
+            k->vel_dir[1] = FX(vyv / len);
+            k->vel_dir[2] = FX(vz / len);
+        }
+        if (len > FXF(3328)) { /* corte 0xd000 mundo, 3D */
+            float s = FXF(3328) / len;
+            for (int a = 0; a < 3; a++)
+                k->vel_x[a] = (s32)(k->vel_x[a] * s);
+            vx *= s; vyv *= s; vz *= s;
+            len = FXF(3328);
+        }
+        k->vel_len = FX(len);
+        if (len > 0.001f)
+            k->move_yaw = FX(atan2f(-vx, -vz));
+        k->vel[0] = k->vel_x[0] >> 4;
+        k->vel[2] = k->vel_x[2] >> 4;
+        k->vel[1] = vy;
+        vel_y_total_x = k->vel_x[1];
+        vel_y_total = vel_y_total_x >> 4;
+    } else {
+        fx32 pull_model = k->pull_speed >> 4;
+        /* DS12: velocidade mundo = mul(eased, scaled_x), modelo
+         * e' mundo>>4 (sem truncar scaled antes) */
+        fx32 evx = DS12_PARAMS ? (mul12(k->eased_fwd[0], scaled_x) >> 4)
+                               : fx_mul(k->eased_fwd[0], scaled);
+        fx32 evz = DS12_PARAMS ? (mul12(k->eased_fwd[2], scaled_x) >> 4)
+                               : fx_mul(k->eased_fwd[2], scaled);
+        fx32 evy = DS12_PARAMS ? (mul12(k->eased_fwd[1], scaled_x) >> 4)
+                               : fx_mul(k->eased_fwd[1], scaled);
+        k->vel[0] = evx +
+                    k->push_vel[0] +
+#if DS15_HITVEL_Q1
+                    k->hit_vel_prev[0] +
+#else
+                    k->hit_vel_prev2[0] +
+#endif
+                    k->point_motion[0] +
+                    fx_mul(k->pull_dir[0], pull_model);
+        k->vel[2] = evz +
+                    k->push_vel[2] +
+#if DS15_HITVEL_Q1
+                    k->hit_vel_prev[2] +
+#else
+                    k->hit_vel_prev2[2] +
+#endif
+                    k->point_motion[2] +
+                    fx_mul(k->pull_dir[2], pull_model);
+        vel_y_total = evy + vy +
+                      k->push_vel[1] +
+#if DS15_HITVEL_Q1
+                      k->hit_vel_prev[1] +
+#else
+                      k->hit_vel_prev2[1] +
+#endif
+                      k->point_motion[1] +
+                      fx_mul(k->pull_dir[1], pull_model);
+        if (DS11_TILT && k->vel_scale != FX_ONE) {
+            k->vel[0] = fx_mul(k->vel[0], k->vel_scale);
+            k->vel[2] = fx_mul(k->vel[2], k->vel_scale);
+            vel_y_total = fx_mul(vel_y_total, k->vel_scale);
+        }
+        if (respawn_scale != FX_ONE) {
+            k->vel[0] = fx_mul(k->vel[0], respawn_scale);
+            k->vel[2] = fx_mul(k->vel[2], respawn_scale);
+            vel_y_total = fx_mul(vel_y_total, respawn_scale);
+        }
+        if (k->airborne && k->air_frames > 5) {
+            if (vel_y_total < -1536) vel_y_total = -1536; /* -0x6000 */
+        }
+        k->vel[1] = vy;
+        float vx = FXF(k->vel[0]), vz = FXF(k->vel[2]);
+        float vyv = FXF(vel_y_total);
+        float len = sqrtf(vx * vx + vyv * vyv + vz * vz);
+        if (len > 0.0001f) {
+            k->vel_dir[0] = FX(vx / len);
+            k->vel_dir[1] = FX(vyv / len);
+            k->vel_dir[2] = FX(vz / len);
+        }
+        if (len > FXF(3328)) { /* corte 0xd000 mundo, 3D */
+            float s = FXF(3328) / len;
+            k->vel[0] = FX(vx * s); k->vel[2] = FX(vz * s);
+            vel_y_total = FX(vyv * s);
+            len = FXF(3328);
+        }
+        k->vel_len = FX(len);
+        if (len > 0.001f)
+            k->move_yaw = FX(atan2f(-vx, -vz));
+    }
+    /* decay do bounce apos mover (aqui: apos construir a vel.) */
+    {
+        fx32 decay = k->airborne ? 0xfae : 0xee1;
+        for (int a = 0; a < 3; a++)
+            k->hit_vel[a] = fx_mul(k->hit_vel[a], decay);
+        s64 sq = (s64)k->hit_vel[0] * k->hit_vel[0] +
+                 (s64)k->hit_vel[1] * k->hit_vel[1] +
+                 (s64)k->hit_vel[2] * k->hit_vel[2];
+        if (sq < 164) /* 0xa429 mundo -> modelo fx */
+            k->hit_vel[0] = k->hit_vel[1] = k->hit_vel[2] = 0;
+    }
+
+    fx32 prev_x = k->prev_pos[0], prev_z = k->prev_pos[2];
+    k->contact_touch = 0;
+    k->hit_factor = FX_ONE; /* clamp ja usou; contato redefine */
+#if DS11_SPHERE
+    /* move uma vez (sem subpassos): a esfera agregada resolve */
+    if (DS13_SUBPIXEL) {
+        for (int a = 0; a < 3; a++) {
+            k->pos_x[a] += k->vel_x[a];
+            k->pos[a] = k->pos_x[a] >> 4;
+        }
+    } else {
+        k->pos[0] += k->vel[0];
+        k->pos[2] += k->vel[2];
+        k->pos[1] += vel_y_total;
+    }
+#else
+    if (DS13_SUBPIXEL) {
+        /* integra pos_x em subpassos sem perder o resto da
+         * divisao (vel/sub truncado perdia ate sub-1 fx/frame);
+         * push de parede ja entra em pos_x (collide_walls) */
+        float step = fmaxf(fabsf(k->vel_x[0] / 65536.0f),
+                           fabsf(k->vel_x[2] / 65536.0f));
+        int sub = (int)(step / 0.12f) + 1;
+        if (sub > 8) sub = 8;
+        s32 base0 = k->vel_x[0] / sub, base2 = k->vel_x[2] / sub;
+        s32 rem0 = k->vel_x[0] - base0 * sub;
+        s32 rem2 = k->vel_x[2] - base2 * sub;
+        for (int i = 0; i < sub; i++) {
+            k->pos_x[0] += base0 + (i < (rem0 < 0 ? -rem0 : rem0)
+                                    ? (rem0 < 0 ? -1 : 1) : 0);
+            k->pos_x[2] += base2 + (i < (rem2 < 0 ? -rem2 : rem2)
+                                    ? (rem2 < 0 ? -1 : 1) : 0);
+            k->pos[0] = k->pos_x[0] >> 4;
+            k->pos[2] = k->pos_x[2] >> 4;
+            collide_walls(rd, k, par->radius);
+        }
+        k->pos_x[1] += vel_y_total_x;
+        k->pos[1] = k->pos_x[1] >> 4;
+    } else {
+        float step = fmaxf(fabsf(FXF(k->vel[0])), fabsf(FXF(k->vel[2])));
+        int sub = (int)(step / (DS15_SUBSTEP_X100 / 100.0f)) + 1;
+        if (sub > 8) sub = 8;
+        for (int i = 0; i < sub; i++) {
+            k->pos[0] += k->vel[0] / sub;
+            k->pos[2] += k->vel[2] / sub;
+            collide_walls(rd, k, par->radius);
+        }
+        k->pos[1] += vel_y_total;
+    }
+#endif
+
+    int need_respawn = 0;
+#if DS11_SPHERE
+    /* ---- colisao com a pista (CollideKartWithCourse) ---- */
+    {
+        SphereHit h;
+        if (DS13_PRISM)
+            collide_prism_course(rd, k, par_x->radius, &h);
+        else
+            collide_sphere_course(rd, k, par->radius, &h);
+        int was_airborne = k->airborne;
+        int prev_air_frames = k->air_frames;
+        float ground_n[3] = { FXF(k->ground_normal[0]),
+                              FXF(k->ground_normal[1]),
+                              FXF(k->ground_normal[2]) };
+        int ground_hit = 0;
+        k->boost_floor = 0;
+        if (h.any) {
+            if (DS13_SUBPIXEL && k->pos_x_sync) {
+                for (int a = 0; a < 3; a++) {
+                    k->pos_x[a] += (s32)(h.push[a] * 65536.0f);
+                    k->pos[a] = k->pos_x[a] >> 4;
+                }
+            } else {
+                for (int a = 0; a < 3; a++) k->pos[a] += FX(h.push[a]);
+            }
+            /* AdvanceKartPointMotion */
+            if (h.bits & 0x1e34efu) k->point_motion[1] = 0;
+            if (h.point_motion[0] != 0.0f ||
+                h.point_motion[1] != 0.0f ||
+                h.point_motion[2] != 0.0f) {
+                float diff[3];
+                for (int a = 0; a < 3; a++)
+                    diff[a] = h.point_motion[a] -
+                              FXF(k->point_motion[a]);
+                if (v3_len_f(diff) < 0.061f) {
+                    for (int a = 0; a < 3; a++)
+                        k->point_motion[a] = FX(h.point_motion[a]);
+                } else {
+                    for (int a = 0; a < 3; a++)
+                        k->point_motion[a] += FX(diff[a] * 0.1f);
+                }
+                k->vel[1] += k->point_motion[1];
+                k->point_motion[1] = 0;
+            } else {
+                k->point_motion[0] = fx_mul(k->point_motion[0], 0xf33);
+                k->point_motion[1] = fx_mul(k->point_motion[1], 0xe66);
+                k->point_motion[2] = fx_mul(k->point_motion[2], 0xf33);
+                s64 sq = (s64)k->point_motion[0] * k->point_motion[0] +
+                         (s64)k->point_motion[1] * k->point_motion[1] +
+                         (s64)k->point_motion[2] * k->point_motion[2];
+                if (sq < 164)
+                    k->point_motion[0] = k->point_motion[1] =
+                        k->point_motion[2] = 0;
+            }
+            /* contato de parede kinds 8/9/21 (ApplyKartCourseContact) */
+            if (h.bits & 0x200300u) {
+                float n[3] = { h.second_normal[0], h.second_normal[1],
+                               h.second_normal[2] };
+                float nl = v3_len_f(n);
+                if (nl > 0.001f) {
+                    n[0] /= nl; n[1] /= nl; n[2] /= nl;
+                }
+                int hit_value = sphere_pick(&h, 0x214300u);
+                int ckind = (hit_value >> 8) & 0x1f;
+                int cvariant = (hit_value >> 5) & 7;
+                fx32 base_hf = (h.bits & 0x200000u) ? FX_ONE : 0xccd;
+                k->contact_touch = 1;
+                k->contact_kind = ckind;
+                k->contact_variant = cvariant;
+                for (int a = 0; a < 3; a++)
+                    k->contact_normal[a] = FX(n[a]);
+                float nxz = sqrtf(n[0] * n[0] + n[2] * n[2]);
+                if (nxz > 0.001f) {
+                    k->contact_nx = FX(n[0] / nxz);
+                    k->contact_nz = FX(n[2] / nxz);
+                }
+                /* hitFactor = base x clamp(dot(signedTurned,n)+1) */
+                float st[3] = { FXF(k->signed_turned_fwd[0]),
+                                FXF(k->signed_turned_fwd[1]),
+                                FXF(k->signed_turned_fwd[2]) };
+                fx32 ff = FX(v3_dot_f(st, n)) + FX_ONE;
+                if (ff > FX_ONE) ff = FX_ONE;
+                if (ff < 0x29) ff = 0x29;
+                if (DS11_HITFACTOR)
+                    k->hit_factor = fx_mul(base_hf, ff);
+                /* projeta bounce atual e anterior fora da normal */
+                for (int q = 0; q < 2; q++) {
+                    fx32 *hv = q ? k->hit_vel_prev : k->hit_vel;
+                    fx32 hd = fx_mul(hv[0], FX(n[0])) +
+                              fx_mul(hv[1], FX(n[1])) +
+                              fx_mul(hv[2], FX(n[2]));
+                    hv[0] -= fx_mul(FX(n[0]), hd);
+                    hv[1] -= fx_mul(FX(n[1]), hd);
+                    hv[2] -= fx_mul(FX(n[2]), hd);
+                }
+                float pm_dot = FXF(k->point_motion[0]) * n[0] +
+                               FXF(k->point_motion[1]) * n[1] +
+                               FXF(k->point_motion[2]) * n[2];
+                if (pm_dot < -0.5f)
+                    k->point_motion[0] = k->point_motion[1] =
+                        k->point_motion[2] = 0;
+                if (!k->was_contact) {
+                    float r2[3] = { FXF(k->rot_row[2][0]),
+                                    FXF(k->rot_row[2][1]),
+                                    FXF(k->rot_row[2][2]) };
+                    float fwd_dot = v3_dot_f(r2, n);
+                    k->drift_charge = 0;
+                    k->heading_rate = 0; k->heading_rate_x = 0;
+                    k->coll_cooldown = 20;
+                    if (k->vel_len > 384) { /* 0x1800 mundo */
+                        k->events |= RACE_EV_COLLISION;
+                        if (k->boost_timer <= 0 && base_hf != FX_ONE) {
+                            float vel3[3] = { FXF(k->vel[0]),
+                                              FXF(vel_y_total),
+                                              FXF(k->vel[2]) };
+                            float into = v3_dot_f(vel3, n);
+                            if (into != 0.0f) {
+                                float b = -0.3f * into; /* 0x4cd */
+                                k->hit_vel[0] = FX(n[0] * b);
+                                k->hit_vel[2] = FX(n[2] * b);
+                                k->hit_vel[1] = 0;
+                                k->vel[1] += FX(n[1] * b);
+                            }
+                        }
+                    }
+                    if (fwd_dot > 0.0f) {
+                        k->hit_factor = 0x4cd;
+                        if (k->surface_group != 8 &&
+                            k->surface_group != 11) {
+                            k->boost_timer = 0; k->boost_is_item = 0;
+                        }
+                        if (k->vel_len > 512 && base_hf != FX_ONE) {
+                            s32 units = ((k->vel_len << 4) >> 12) * 100;
+                            if (DS12_HEADING) {
+                                if (k->turn_angle_x < 0)
+                                    units = -units;
+                            } else if (k->turn_angle > 0)
+                                units = -units;
+                            k->heading_rate_x = units;
+                            k->heading_rate =
+                                (fx32)(units * 25736 / 65536);
+                        }
+                    } else if (k->vel_len > 512 &&
+                               base_hf != FX_ONE) {
+                        fx32 factor = FX_ONE - ff;
+                        if (k->vel_len > 384 && factor > 0x19a) {
+                            s32 units = (s32)((((s64)(k->vel_len << 4) *
+                                                factor) >> 12) >> 12) * 30;
+                            float cr[3];
+                            v3_cross_f(st, n, cr);
+                            float r1[3] = { FXF(k->rot_row[1][0]),
+                                            FXF(k->rot_row[1][1]),
+                                            FXF(k->rot_row[1][2]) };
+                            if (v3_dot_f(cr, r1) < 0.0f) units = -units;
+                            k->heading_rate_x = units;
+                            k->heading_rate =
+                                (fx32)(units * 25736 / 65536);
+                        }
+                    }
+                    k->turn_angle = 0; k->turn_angle_x = 0;
+                }
+                k->was_contact = 1;
+                k->course_hit_timer = 3;
+                /* push velocity (lowestOffset longe + attr bit1) */
+                float low_h = sqrtf(h.lowest[0] * h.lowest[0] +
+                                    h.lowest[2] * h.lowest[2]);
+                if ((h.bits & 0x2000000u) && low_h > 0.061f) {
+                    float ll = v3_len_f(h.lowest);
+                    if (ll > 0.001f) {
+                        float sc = -0.03125f / ll; /* 0x802 mundo */
+                        k->push_vel[0] = FX(h.lowest[0] * sc);
+                        k->push_vel[2] = FX(h.lowest[2] * sc);
+                        k->push_vel[1] = -26; /* -0x19a>>4 */
+                    }
+                } else {
+                    k->push_vel[0] = k->push_vel[1] = k->push_vel[2] = 0;
+                }
+            } else {
+                k->was_contact = 0;
+                if (k->course_hit_timer > 0) k->course_hit_timer--;
+            }
+            /* chao (masked ground bits + normal valida) */
+            float nlen2 = v3_dot_f(h.normal, h.normal);
+            if ((h.bits & 0x1e34efu) && nlen2 >= 0.001f) {
+                ground_hit = 1;
+                ground_n[0] = h.normal[0]; ground_n[1] = h.normal[1];
+                ground_n[2] = h.normal[2];
+                float gl = sqrtf(nlen2);
+                ground_n[0] /= gl; ground_n[1] /= gl; ground_n[2] /= gl;
+                k->jump_limit = 0;
+                /* RefreshKartSurface */
+                int hit_value = sphere_pick(&h, 0x1e34efu);
+                int skind = (hit_value >> 8) & 0x1f;
+                int svariant = (hit_value >> 5) & 7;
+                static const int kind_group[22] = {
+                    0,5,2,3,0,4,6,8,0,0,0,0,8,0,0,9,0,10,8,11,0,0
+                };
+                int sgroup = skind < 22 ? kind_group[skind] : 0;
+                int prev_group = k->surface_group;
+                k->surface_kind = skind;
+                k->surface_variant = svariant;
+                k->surface_group = sgroup;
+                k->surface = (sgroup >= 2 && sgroup <= 7) ? 1 : 0;
+                if (DS12_SURFACE_TIMING) {
+                    refresh_surface(k, rd, par, sgroup, skind);
+                } else {
+                    fx32 target = par->surf_factor[sgroup];
+                    if (target < FX_ONE) {
+                        fx32 cf = (k->char_row >= 0 &&
+                                   k->char_row < rd->char_count)
+                                  ? rd->char_surf[k->char_row]
+                                  : rd->char_surf_factor;
+                        target = fx_mul(target, cf);
+                    }
+                    if (target >= k->surf_factor_state)
+                        k->surf_factor_state = target;
+                    else
+                        k->surf_factor_state +=
+                            fx_mul(target - k->surf_factor_state,
+                                   FX(0.30f));
+                }
+                if (!DS12_SURFACE_TIMING &&
+                    (skind == 7 || skind == 18 || skind == 19)) {
+                    int want_group = skind == 19 ? 11 : 8;
+                    if (prev_group == want_group)
+                        k->boost_timer = 60;
+                    else if (k->boost_timer < 60)
+                        k->boost_timer = 60;
+                    k->boost_is_item = 1;
+                    if (skind == 18) k->boost_floor = 1;
+                    k->events |= RACE_EV_BOOST;
+                }
+                if (skind == 12) {
+                    static const fx32 jvy[5] = {0x180, 0x200, 0x300,
+                                                0x80, 0x400};
+                    static const fx32 jlim[5] = {0x700, 0x640, 0x400,
+                                                 0x680, 0x3c0};
+                    int var = svariant > 4 ? 0 : svariant;
+                    k->vel[1] = jvy[var];
+                    k->jump_limit = jlim[var];
+                    k->events |= RACE_EV_BOOST;
+                }
+                if (skind == 15 && rd->ktpc_count > 0) {
+                    if (rd->cpoi_count > 0) {
+                        k->cannon = 1;
+                    } else {
+                        for (int i = 0; i < rd->ktpc_count; i++) {
+                            if (rd->ktpc[i].key != (u16)svariant)
+                                continue;
+                            k->pos[0] = rd->ktpc[i].pos[0];
+                            k->pos[1] = rd->ktpc[i].pos[1];
+                            k->pos[2] = rd->ktpc[i].pos[2];
+                            k->yaw = k->move_yaw = angle_wrap((fx32)(
+                                ((s64)(rd->ktpc[i].rot_deg[1] +
+                                       FX(180.0f)) * 25736) / 1474560));
+                            k->speed = 1280;
+                            k->vel[1] = 768;
+                            k->eased_fwd[0] = -fx_sin(k->yaw);
+                            k->eased_fwd[1] = 0;
+                            k->eased_fwd[2] = -fx_cos(k->yaw);
+                            break;
+                        }
+                    }
+                }
+                k->attractor_on = skind == 17;
+                /* AdvanceKartQuaternionBlendFactor */
+                {
+                    float old_n[3] = { FXF(k->ground_normal[0]),
+                                       FXF(k->ground_normal[1]),
+                                       FXF(k->ground_normal[2]) };
+                    float dot = v3_dot_f(old_n, ground_n);
+                    fx32 max_factor = sgroup == 11 ? 0x4cd : 0x1ec;
+                    if (dot < 0.0f) dot = 0.0f;
+                    if (dot >= 0.9f) { /* 0xe66 */
+                        if (k->quat_blend < max_factor) {
+                            k->quat_blend += 0x14;
+                            if (k->quat_blend > max_factor)
+                                k->quat_blend = max_factor;
+                        }
+                    } else {
+                        k->quat_blend = fx_mul(max_factor, ratio);
+                    }
+                }
+                if (k->vel[1] < 0 && skind != 12) {
+                    if (DS12_VERTICAL) {
+                        k->vert_x = skind == 19 ? -0x2b9 : -0xd9d;
+                        k->vel[1] = k->vert_x >> 4;
+                    } else
+                        k->vel[1] = sgroup == 11 ? -44 : -218;
+                }
+                /* ApplyKartLanding */
+                if (was_airborne) {
+                    if (k->landing_timer <= 0) {
+                    }
+                    k->landing_timer = 7;
+                    float vel3[3] = { FXF(k->vel[0]), FXF(vel_y_total),
+                                      FXF(k->vel[2]) };
+                    if (vel_y_total < 0 &&
+                        (prev_air_frames > 25 ||
+                         FXF(k->ground_y - k->pos[1]) > 1.875f)) {
+                        float dot = v3_dot_f(ground_n, vel3);
+                        float nv[3] = { ground_n[0] * dot,
+                                        ground_n[1] * dot,
+                                        ground_n[2] * dot };
+                        if (v3_len_f(nv) > FXF(512)) {
+                            fx32 cap = fx_mul(k->surf_factor_state,
+                                              384); /* 0x1800>>4 */
+                            fx32 bounce = fx_mul(fx_abs(FX(nv[1])),
+                                                 0x99a);
+                            if (bounce > cap) bounce = cap;
+                            k->vel[1] = bounce;
+                        }
+                    }
+                    if (prev_air_frames > 20) {
+                        float r2[3] = { FXF(k->rot_row[2][0]),
+                                        FXF(k->rot_row[2][1]),
+                                        FXF(k->rot_row[2][2]) };
+                        float dot = v3_dot_f(r2, ground_n);
+                        if (dot < 0.0f && k->air_tilt_angle > 0x3e8)
+                            k->speed = fx_mul(k->speed,
+                                              FX_ONE + FX(dot));
+                    }
+                }
+                k->airborne = 0;
+                k->air_frames = 0;
+                k->air_tilt_angle = 0;
+                k->ground_y = k->pos[1];
+                /* push velocity final (ramo do chao) */
+                if (k->speed != 0) {
+                    float low_h = sqrtf(h.lowest[0] * h.lowest[0] +
+                                        h.lowest[2] * h.lowest[2]);
+                    if ((h.bits & 0x2000000u) && low_h > 0.061f) {
+                        float ll = v3_len_f(h.lowest);
+                        if (ll > 0.001f) {
+                            float sc = -0.03125f / ll;
+                            k->push_vel[0] = FX(h.lowest[0] * sc);
+                            k->push_vel[2] = FX(h.lowest[2] * sc);
+                            k->push_vel[1] = -26;
+                        }
+                    } else {
+                        k->push_vel[0] = k->push_vel[1] =
+                            k->push_vel[2] = 0;
+                    }
+                }
+            } else {
+                k->airborne = 1; k->surface = 2;
+                k->surface_group = -1;
+                k->air_frames++;
+            }
+        } else {
+            k->was_contact = 0;
+            k->airborne = 1; k->surface = 2;
+            k->surface_group = -1;
+            k->air_frames++;
+        }
+        if (k->landing_timer > 0) k->landing_timer--;
+        /* attractor (ApplyKartAttractorPull + decay) */
+        if (k->attractor_on && rd->obji_x) {
+            for (int i = 0; i < rd->obji_count; i++) {
+                if (rd->obji[i].id != 2) continue;
+                if (rd->obji_x[i].settings[0] != k->surface_variant)
+                    continue;
+                int si = race->cc == 50 ? 1 : race->cc == 100 ? 2 : 3;
+                s32 limit = rd->obji_x[i].settings[si] * 150;
+                s32 step = 0x333;
+                if (kind == KART_BOT) { limit >>= 1; step >>= 1; }
+                if (k->pull_speed == 0) {
+                    float ox = FXF(rd->obji[i].pos[0] - k->pos[0]);
+                    float oy = FXF(rd->obji[i].pos[1] - k->pos[1]);
+                    float oz = FXF(rd->obji[i].pos[2] - k->pos[2]);
+                    float dot = ox * ground_n[0] + oy * ground_n[1] +
+                                oz * ground_n[2];
+                    ox -= ground_n[0] * dot; oy -= ground_n[1] * dot;
+                    oz -= ground_n[2] * dot;
+                    float ol = sqrtf(ox * ox + oy * oy + oz * oz);
+                    if (ol > 0.001f) {
+                        k->pull_dir[0] = FX(ox / ol);
+                        k->pull_dir[1] = FX(oy / ol);
+                        k->pull_dir[2] = FX(oz / ol);
+                    }
+                }
+                k->pull_speed += step;
+                if (k->pull_speed > limit) k->pull_speed = limit;
+                break;
+            }
+        }
+        k->pull_speed = fx_mul(k->pull_speed, 0xf33);
+        if (k->pull_speed < 0x29 && k->pull_speed > -0x29)
+            k->pull_speed = 0;
+        if (DS12_RESPAWN) {
+            if (ground_hit) k->respawn_landing = 0;
+            if (h.bits & 0xc00u) {
+                int rv = sphere_pick(&h, 0xc00u);
+                respawn_start(race, k, (rv >> 8) & 0x1f,
+                              (rv >> 5) & 7);
+            } else if (k->pos[1] < 0) {
+                respawn_start(race, k, 0, 0);
+            }
+        } else if (!ground_hit &&
+                   (k->pos[1] < k->ground_y - FX(8.0f) ||
+                    k->air_frames > 150))
+            need_respawn = 1;
+        if (need_respawn && is_player) race->score_respawns++;
+        if (need_respawn) {
+            if (rd->cpoi_count <= 0) {
+                k->pos[0] = rd->spawn[0]; k->pos[1] = rd->spawn[1];
+                k->pos[2] = rd->spawn[2];
+            } else {
+                int cp = (k->checkpoint + rd->cpoi_count - 1) %
+                         rd->cpoi_count;
+                const RaceCheckpoint *c = &rd->cpoi[cp];
+                k->pos[0] = (c->x1 + c->x2) / 2;
+                k->pos[2] = (c->z1 + c->z2) / 2;
+                fx32 y2; int s2;
+                k->pos[1] = race_ground(rd, k->pos[0], k->pos[2],
+                                        rd->spawn[1] + FX(40.0f),
+                                        &y2, &s2) ? y2 : rd->spawn[1];
+                const RaceCheckpoint *nn = &rd->cpoi[k->checkpoint];
+                float dx = FXF((nn->x1 + nn->x2) / 2 - k->pos[0]);
+                float dz = FXF((nn->z1 + nn->z2) / 2 - k->pos[2]);
+                k->yaw = k->move_yaw = FX(atan2f(-dx, -dz));
+            }
+            k->speed = 0; k->vel[0] = k->vel[1] = k->vel[2] = 0;
+            k->drifting = 0; k->hopping = 0; k->drift_armed = 0;
+            k->ground_y = k->pos[1]; k->air_frames = 0;
+            k->airborne = 0; k->was_contact = 0;
+            prev_x = k->pos[0]; prev_z = k->pos[2];
+            k->ds_init = 0;
+            ds_state_init(k);
+            ground_n[0] = 0; ground_n[1] = 1; ground_n[2] = 0;
+        }
+        /* orientacao + draw state; groundNormal atualiza depois */
+        ds_orientation(k, ground_n);
+        if (ground_hit && !need_respawn) {
+            k->ground_normal[0] = FX(ground_n[0]);
+            k->ground_normal[1] = FX(ground_n[1]);
+            k->ground_normal[2] = FX(ground_n[2]);
+        }
+    }
+#else
+    /* ---- caminho antigo: snap de chao + contato XZ ---- */
+    {
+        fx32 gy; int surf = 0;
+        s32 gy_x = 0;
+        int ground_found;
+        if (DS13_SUBPIXEL && DS13_GROUND) {
+            ground_found = race_ground_x(rd, k->pos_x[0], k->pos_x[2],
+                                         k->pos_x[1], &gy_x, &surf);
+            gy = gy_x >> 4;
+        } else {
+            ground_found = race_ground(rd, k->pos[0], k->pos[2],
+                                       k->pos[1], &gy, &surf);
+            gy_x = gy << 4;
+        }
+        if (ground_found) {
+#if DS15_SNAP_HI
+            if (k->pos[1] <= gy + FX(0.60f) &&
+#else
+            if (k->pos[1] <= gy + FX(0.35f) &&
+#endif
+                k->pos[1] >= gy - FX(1.0f) && k->vel[1] <= FX(0.02f)) {
+                if (DS13_SUBPIXEL && DS13_GROUND) {
+                    k->pos_x[1] = gy_x;
+                    k->pos[1] = gy_x >> 4;
+                    gy = k->pos[1];
+                } else
+                    k->pos[1] = gy;
+#if DS15_LANDING_OLD
+                /* ApplyKartLanding no caminho antigo: bounce
+                 * apos voo longo (cap superficie x 0x1800) */
+                if (k->airborne && k->air_frames > 25 &&
+                    k->vel[1] < -512) {
+                    fx32 cap = fx_mul(k->surf_factor_state, 384);
+                    fx32 bounce = fx_mul(-k->vel[1], 0x99a);
+                    if (bounce > cap) bounce = cap;
+                    k->vel[1] = bounce;
+                    k->vert_x = bounce << 4;
+                } else
+#endif
+                if (k->vel[1] < 0) {
+                    if (DS12_VERTICAL || DS15_GRAV_FRAC) {
+                        k->vert_x = last_ground_kind == 19
+                                    ? -0x2b9 : -0xd9d;
+                        k->vel[1] = k->vert_x >> 4;
+                    } else if (DS16_VERT_RESET_KIND19)
+                        k->vel[1] = last_ground_kind == 19
+                                    ? -44 : -218;
+                    else
+                        k->vel[1] = (last_ground_group == 8 ||
+                                     last_ground_group == 11)
+                                    ? -44 : -218;
+                }
+#if DS16_JUMP_CLEAR
+                if (last_ground_kind != 12) k->jump_limit = 0;
+#endif
+#if DS16_LANDING_SLOWDOWN
+                if (k->airborne && k->air_frames > 20 &&
+                    k->air_tilt_angle > 0x3e8) {
+                    float r2x = FXF(k->rot_row[2][0]);
+                    float r2y = FXF(k->rot_row[2][1]);
+                    float r2z = FXF(k->rot_row[2][2]);
+                    float gnx = last_ground_normal[0] / 4096.0f;
+                    float gny = last_ground_normal[1] / 4096.0f;
+                    float gnz = last_ground_normal[2] / 4096.0f;
+                    float dot = r2x * gnx + r2y * gny + r2z * gnz;
+                    if (dot < 0.0f)
+                        k->speed = fx_mul(k->speed,
+                                          FX_ONE + FX(dot));
+                }
+#endif
+                k->airborne = 0;
+                k->ground_y = gy; k->air_frames = 0;
+                k->surface = surf;
+                k->surface_group = last_ground_group;
+#if DS15_QUATBLEND
+                /* AdvanceKartQuaternionBlendFactor (como no ramo
+                 * da esfera): dot>=0xe66 sobe +0x14 ate o maximo
+                 * (0x1ec, painel 0x4cd); senao maximo x ratio */
+                {
+                    float on[3] = { FXF(k->ground_normal[0]),
+                                    FXF(k->ground_normal[1]),
+                                    FXF(k->ground_normal[2]) };
+                    float nn[3] = { last_ground_normal[0] / 4096.0f,
+                                    last_ground_normal[1] / 4096.0f,
+                                    last_ground_normal[2] / 4096.0f };
+                    float dot = v3_dot_f(on, nn);
+                    fx32 max_factor = last_ground_group == 11
+                                      ? 0x4cd : 0x1ec;
+                    if (dot >= 0.9f) {
+                        if (k->quat_blend < max_factor) {
+                            k->quat_blend += 0x14;
+                            if (k->quat_blend > max_factor)
+                                k->quat_blend = max_factor;
+                        }
+                    } else {
+                        if (dot < 0.0f) dot = 0.0f;
+                        k->quat_blend = fx_mul(max_factor, ratio);
+                    }
+                }
+#endif
+                k->ground_normal[0] = last_ground_normal[0];
+                k->ground_normal[1] = last_ground_normal[1];
+                k->ground_normal[2] = last_ground_normal[2];
+                k->surface_kind = last_ground_kind;
+                k->surface_variant = last_ground_variant;
+#if DS15_PANEL_COLLISION
+                if ((last_ground_kind == 7 ||
+                     last_ground_kind == 18 ||
+                     last_ground_kind == 19) &&
+                    k->boost_timer < 60) {
+                    k->boost_timer = 60; k->boost_is_item = 1;
+                    if (last_ground_kind == 18 && k->speed < 2176)
+                        k->speed = 2176;
+                    k->events |= RACE_EV_BOOST;
+                }
+#endif
+                if (DS12_SURFACE_TIMING)
+                    refresh_surface(k, rd, par, last_ground_group,
+                                    last_ground_kind);
+                if (DS12_RESPAWN) {
+                    k->respawn_landing = 0;
+                    if (last_ground_kind == 10 ||
+                        last_ground_kind == 11)
+                        respawn_start(race, k, last_ground_kind,
+                                      last_ground_variant);
+                }
+                if (last_ground_kind == 15 && rd->ktpc_count > 0 &&
+                    rd->cpoi_count > 0)
+                    k->cannon = 1;
+                if (last_ground_kind == 12) {
+                    static const fx32 jvy[5] = {0x180, 0x200, 0x300,
+                                                0x80, 0x400};
+                    static const fx32 jlim[5] = {0x700, 0x640, 0x400,
+                                                 0x680, 0x3c0};
+                    int var = last_ground_variant > 4
+                              ? 0 : last_ground_variant;
+                    if (DS12_VERTICAL) {
+                        static const s32 jvyx[5] = {0x1800, 0x2000,
+                            0x3000, 0x800, 0x4000};
+                        k->vert_x = jvyx[var];
+                    }
+                    k->vel[1] = jvy[var];
+                    k->jump_limit = jlim[var];
+                    k->airborne = 1;
+                    k->events |= RACE_EV_BOOST;
+                }
+            } else {
+                k->airborne = 1; k->surface = 2; k->air_frames++;
+                if (DS12_RESPAWN) {
+                    if (k->pos[1] < 0)
+                        respawn_start(race, k, 0, 0);
+                } else if (k->pos[1] < gy - FX(8.0f))
+                    need_respawn = 1;
+            }
+        } else {
+            k->airborne = 1; k->surface = 2; k->air_frames++;
+            if (DS12_RESPAWN) {
+                if (k->pos[1] < 0) respawn_start(race, k, 0, 0);
+            } else if (k->pos[1] < k->ground_y - FX(8.0f) ||
+                       k->air_frames > 150)
+                need_respawn = 1;
+        }
+        if (need_respawn && is_player) race->score_respawns++;
+#if DS15_RESPAWN_SLOT
+        if (need_respawn) {
+            /* drop imediato no slot KTPJ do checkpoint atual
+             * (sem a espera de 121f do DS12_RESPAWN) */
+            if (rd->cpoi_x && rd->cpoi_count > 0) {
+                int cur = (k->checkpoint + rd->cpoi_count - 1) %
+                          rd->cpoi_count;
+                k->respawn_slot = rd->cpoi_x[cur].respawn_slot;
+            } else
+                k->respawn_slot = -1;
+            respawn_drop(race, k);
+            k->contact_touch = 0; k->was_contact = 0;
+            prev_x = k->pos[0]; prev_z = k->pos[2];
+            need_respawn = 0;
+        }
+#endif
+        if (need_respawn && rd->cpoi_count <= 0) {
+            k->pos[0] = rd->spawn[0]; k->pos[1] = rd->spawn[1];
+            k->pos[2] = rd->spawn[2];
+            k->speed = 0; k->vel[0] = k->vel[1] = k->vel[2] = 0;
+            k->ground_y = k->pos[1]; k->air_frames = 0;
+            k->airborne = 0;
+            prev_x = k->pos[0]; prev_z = k->pos[2];
+        } else if (need_respawn) {
+            int cp = (k->checkpoint + rd->cpoi_count - 1) %
+                     rd->cpoi_count;
+            const RaceCheckpoint *c = &rd->cpoi[cp];
+            k->pos[0] = (c->x1 + c->x2) / 2;
+            k->pos[2] = (c->z1 + c->z2) / 2;
+            fx32 y2; int s2;
+            k->pos[1] = race_ground(rd, k->pos[0], k->pos[2],
+                                    rd->spawn[1] + FX(40.0f), &y2, &s2)
+                        ? y2 : rd->spawn[1];
+            k->surface_group = last_ground_group;
+            const RaceCheckpoint *nn = &rd->cpoi[k->checkpoint];
+            float dx = FXF((nn->x1 + nn->x2) / 2 - k->pos[0]);
+            float dz = FXF((nn->z1 + nn->z2) / 2 - k->pos[2]);
+            k->yaw = k->move_yaw = FX(atan2f(-dx, -dz));
+            k->speed = 0; k->vel[0] = k->vel[1] = k->vel[2] = 0;
+            k->drifting = 0; k->hopping = 0;
+            prev_x = k->pos[0]; prev_z = k->pos[2];
+            k->ground_y = k->pos[1]; k->air_frames = 0;
+            k->airborne = 0;
+                }
+        if (k->contact_touch && !need_respawn) {
+            fx32 nx = k->contact_nx, nz = k->contact_nz;
+#if DS15_HITF_EVERY
+            /* ApplyKartCourseContact: hitFactor todo frame de
+             * contato = base (0xccd, kind21 isento) x
+             * clamp(dot(signedTurned, normal)+1, 0x29, 1);
+             * primeiro contato de frente sobrescreve 0x4cd */
+            {
+                fx32 ff = fx_mul(k->signed_turned_fwd[0], nx) +
+                          fx_mul(k->signed_turned_fwd[2], nz) +
+                          FX_ONE;
+                if (ff > FX_ONE) ff = FX_ONE;
+                if (ff < 0x29) ff = 0x29;
+                k->hit_factor = fx_mul(
+                    k->contact_kind == 21 ? FX_ONE : 0xccd, ff);
+            }
+#endif
+            fx32 hd = fx_mul(k->hit_vel[0], nx) +
+                      fx_mul(k->hit_vel[2], nz);
+            k->hit_vel[0] -= fx_mul(nx, hd);
+            k->hit_vel[2] -= fx_mul(nz, hd);
+            if (!k->was_contact) {
+                fx32 fwd_dot = fx_mul(-fx_sin(k->yaw), nx) +
+                               fx_mul(-fx_cos(k->yaw), nz);
+                k->drift_charge = 0;
+                k->heading_rate = 0; k->heading_rate_x = 0;
+                k->coll_cooldown = 20;
+                if (k->vel_len > 384) {
+                    k->events |= RACE_EV_COLLISION;
+                    if (k->boost_timer <= 0 && !DS15_BOUNCE_OFF) {
+                        fx32 into = fx_mul(k->vel[0], nx) +
+                                    fx_mul(k->vel[2], nz);
+                        if (into < 0) {
+                            fx32 b = fx_mul(-0x4cd, into);
+                            k->hit_vel[0] = fx_mul(nx, b);
+                            k->hit_vel[2] = fx_mul(nz, b);
+                            k->hit_vel[1] = 0;
+                        }
+                    }
+                }
+                if (fwd_dot > 0) {
+                    k->hit_factor = 0x4cd;
+                    if (k->surface_group != 8 &&
+                        k->surface_group != 11) {
+                        k->boost_timer = 0; k->boost_is_item = 0;
+                    }
+                    if (k->vel_len > 512 &&
+                        !DS15_CONTACT_HEADING_OFF) {
+                        s32 units = ((k->vel_len << 4) >> 12) * 100;
+                        if (DS12_HEADING) {
+                            if (k->turn_angle_x < 0) units = -units;
+                        } else if (k->turn_angle > 0)
+                            units = -units;
+                        k->heading_rate_x = units;
+                        k->heading_rate =
+                            (fx32)(units * 25736 / 65536);
+                    }
+#if DS16_CONTACT_SIDE
+                } else if (k->vel_len > 512 &&
+                           k->contact_kind != 21) {
+                    fx32 ff = fx_mul(k->signed_turned_fwd[0], nx) +
+                              fx_mul(k->signed_turned_fwd[2], nz) +
+                              FX_ONE;
+                    if (ff > FX_ONE) ff = FX_ONE;
+                    if (ff < 0x29) ff = 0x29;
+                    fx32 factor = FX_ONE - ff;
+                    if (factor > 0x19a) {
+                        s32 units = (s32)((((s64)(k->vel_len << 4) *
+                                            factor) >> 12) >> 12) * 30;
+                        float cr_y = FXF(k->signed_turned_fwd[2]) *
+                                         FXF(nx) -
+                                     FXF(k->signed_turned_fwd[0]) *
+                                         FXF(nz);
+                        if (cr_y < 0.0f) units = -units;
+                        k->heading_rate_x = units;
+                        k->heading_rate =
+                            (fx32)(units * 25736 / 65536);
+                    }
+#endif
+                }
+                k->turn_angle = 0; k->turn_angle_x = 0;
+            }
+        }
+        k->was_contact = k->contact_touch && !need_respawn;
+        float gn[3] = { FXF(k->ground_normal[0]),
+                        FXF(k->ground_normal[1]),
+                        FXF(k->ground_normal[2]) };
+        ds_orientation(k, gn);
+    }
+#endif
+#if !DS11_HITQUEUE_START
+    for (int a = 0; a < 3; a++) {
+        k->hit_vel_prev2[a] = k->hit_vel_prev[a];
+        k->hit_vel_prev[a] = k->hit_vel[a];
+    }
+#endif
+    checkpoint_advance(race, k, prev_x, prev_z);
+}
+
+static u32 ai_rand(Race *race)
+{
+    race->ai_rng = race->ai_rng * 1664525u + 1013904223u;
+    return race->ai_rng >> 16;
+}
+/* sorteio fx12 0..4096 <= limite (convencao da decompilacao) */
+static int ai_roll(Race *race, s32 limit)
+{
+    if (limit <= 0) return 0;
+    if (limit >= 4096) return 1;
+    return (s32)(ai_rand(race) % 4096) <= limit;
+}
+
+/* Avanco do cursor EPOI do bot. Com EPA1, fim de rota com >1 rota
+ * seguinte sorteia uniforme entre os 1os pontos delas, como o
+ * AdvancePointLinkCursor original (RANDOM_BELOW(mNextCount); la
+ * so o efeito Killer forca o indice 0, estado que o bot daqui nao
+ * tem). Sem EPA1 (cnt NULL) e' epoi_next_of puro e nao consome
+ * ai_rng: asset antigo roda identico ao da frente C. */
+static int epoi_advance(Race *race, const RaceData *rd, int i)
+{
+    if (rd->epoi_next_cnt && rd->epoi_next_alt &&
+        i >= 0 && i < rd->epoi_count && rd->epoi_next_cnt[i] > 1)
+        return rd->epoi_next_alt[i * 3 +
+            (int)(ai_rand(race) % (u32)rd->epoi_next_cnt[i])];
+    return epoi_next_of(rd, i);
+}
+
+/* Fase 16 anti-trava por DESLOCAMENTO: encostado na parede o
+ * speed continua 0,31 (limite da IA) e a recuperacao por
+ * speed<0,04 nunca disparava -- o pelotao ficava minutos no
+ * mesmo ponto (t05/t11/t13/t14/t22/t27) ou caindo no spawn
+ * (t24). 2,5 s sem andar 3 unid. = recuperacao.
+ * Bot de corrida (teleport_ok): recoloca no proximo EPOI
+ * apontando p/ o seguinte (frente D, inalterado).
+ * Frente F: kart 0 via race_ai_input e bots de arena NAO
+ * teleportam (jogador humano nao teleporta; teleporte no teste
+ * mascararia trava): dao re de 40 frames com volante cheio
+ * (sinal alterna por janela de tempo) e tentam de novo.
+ * Retorna 1 se a entrada ja e' a re (chamador retorna). */
+static int bot_stuck_recover(Race *race, RaceKart *k,
+                             RaceInput2 *in, int teleport_ok)
+{
+    const RaceData *rd = race->data;
+    if (k->bot_reverse_frames != 0) {
+        in->brake = 1;
+        in->steer = k->bot_reverse_frames > 0 ? FX_ONE : -FX_ONE;
+        k->bot_reverse_frames += k->bot_reverse_frames > 0 ? -1 : 1;
+        if (k->bot_reverse_frames == 0) {
+            k->bot_ref_x = k->pos[0]; k->bot_ref_z = k->pos[2];
+            k->stuck_frames = 0;
+        }
+        return 1;
+    }
+    if (race->frame <= 210 || k->cannon || k->finished) return 0;
+    float rdx = FXF(k->pos[0] - k->bot_ref_x);
+    float rdz = FXF(k->pos[2] - k->bot_ref_z);
+    if (rdx * rdx + rdz * rdz > 9.0f) {
+        k->bot_ref_x = k->pos[0]; k->bot_ref_z = k->pos[2];
+        k->stuck_frames = 0;
+        return 0;
+    }
+    if (++k->stuck_frames <= 150) return 0;
+    k->stuck_frames = 0;
+    if (!teleport_ok || rd->epoi_count <= 0) {
+        k->bot_reverse_frames = ((race->frame / 200) & 1) ? 40 : -40;
+        in->brake = 1;
+        in->steer = k->bot_reverse_frames > 0 ? FX_ONE : -FX_ONE;
+        return 1;
+    }
+    /* avanca o alvo: recolocar no mesmo EPOI onde travou
+     * (ex.: t13 e47 na cerca) repetia a trava p/ sempre */
+    k->epoi_idx = epoi_advance(race, rd, k->epoi_idx);
+    const RacePoint *pt = &rd->epoi[k->epoi_idx];
+    const RacePoint *pn = &rd->epoi[epoi_next_of(rd, k->epoi_idx)];
+    k->pos[0] = pt->pos[0]; k->pos[1] = pt->pos[1];
+    k->pos[2] = pt->pos[2];
+    k->yaw = k->move_yaw = FX(atan2f(
+        -FXF(pn->pos[0] - pt->pos[0]),
+        -FXF(pn->pos[2] - pt->pos[2])));
+    k->speed = 0; k->vel[0] = k->vel[1] = k->vel[2] = 0;
+    k->ground_y = k->pos[1]; k->airborne = 0;
+    k->air_frames = 0; k->drifting = 0; k->ai_drift_dir = 0;
+    k->bot_ref_x = k->pos[0]; k->bot_ref_z = k->pos[2];
+    k->epoi_timer = 0;
+    f6_ai_recovery_init(&k->recovery);
+    return 0;
+}
+
+/* Frente F: IA de arena (epoi_count=0: Battle b00-b05, extras
+ * x00-x06, missoes m00-m02). Antes era circulo cego (accel +
+ * steer fixo): com o ai_limit colapsado pelo rubber-band sem
+ * CPOI (ver race_step) os bots andavam ~140-180 unid. em 60 s e
+ * paravam encostados (b02/b03). Agora, como o Battle original:
+ * sem item vai p/ a caixa de item mais perto; com item persegue
+ * o oponente mais perto (balao/shine: o estado do modo vive no
+ * modes.c, aqui nao ha dono do shine p/ priorizar). Volante
+ * proporcional igual ao da corrida; trava = re de recuperacao,
+ * sem teleporte. Nao consome ai_rng: corrida intacta. */
+static void arena_input(Race *race, RaceKart *k, RaceInput2 *in)
+{
+    const RaceData *rd = race->data;
+    if (bot_stuck_recover(race, k, in, 0)) return;
+    float tx = 0, tz = 0, best = 1e30f;
+    int have_target = 0;
+    if (k->item == 0 && !k->roulette_running &&
+        rd->itembox_count > 0) {
+        for (int i = 0; i < rd->itembox_count; i++) {
+            float dx = FXF(rd->itembox[i].pos[0] - k->pos[0]);
+            float dy = FXF(rd->itembox[i].pos[1] - k->pos[1]);
+            float dz = FXF(rd->itembox[i].pos[2] - k->pos[2]);
+            if (dy > 12.0f || dy < -12.0f) continue;
+            float d = dx * dx + dz * dz;
+            if (d < best) {
+                best = d; have_target = 1;
+                tx = FXF(rd->itembox[i].pos[0]);
+                tz = FXF(rd->itembox[i].pos[2]);
+            }
+        }
+    }
+    if (!have_target) {
+        for (int i = 0; i < race->active_karts && i < RACE_KARTS;
+             i++) {
+            if (&race->karts[i] == k) continue;
+            float dx = FXF(race->karts[i].pos[0] - k->pos[0]);
+            float dz = FXF(race->karts[i].pos[2] - k->pos[2]);
+            float d = dx * dx + dz * dz;
+            if (d < best) {
+                best = d; have_target = 1;
+                tx = FXF(race->karts[i].pos[0]);
+                tz = FXF(race->karts[i].pos[2]);
+            }
+        }
+    }
+    if (!have_target) { /* sozinho na arena: circulo antigo */
+        in->accel = 1; in->steer = FX_ONE / 3;
+        return;
+    }
+    float dx = tx - FXF(k->pos[0]), dz = tz - FXF(k->pos[2]);
+    fx32 diff = angle_wrap(FX(atan2f(-dx, -dz)) - k->yaw);
+    in->steer = fx_abs(diff) < FX(0.03f) ? 0
+              : fx_clamp(diff * 2, -FX_ONE, FX_ONE);
+    in->accel = 1;
+    if (fx_abs(diff) > FX(1.25f) && k->speed > FX(0.34f)) {
+        in->accel = 0; in->brake = 1;
+    }
+}
+
+static void bot_input(Race *race, RaceKart *k, RaceInput2 *in)
+{
+    const RaceData *rd = race->data;
+    memset(in, 0, sizeof(*in));
+    if (rd->epoi_count <= 0) { /* arena (frente F) */
+        arena_input(race, k, in);
+        return;
+    }
+    /* anti-trava: bot teleporta (frente D); kart 0 via
+     * race_ai_input da re, sem teleporte (frente F). No jogo
+     * bot_input so e' chamado p/ i>=1. */
+    if (bot_stuck_recover(race, k, in, k != &race->karts[0]))
+        return;
+    /* alvo: waypoint EPOI + offset lateral dinamico (fase 6).
+     * Fase 15F ("IA louca"): avanca tambem quando o kart ja
+     * PASSOU do plano do waypoint (projecao no segmento > 0),
+     * nao so quando entra no raio. Antes, passar ao lado a mais
+     * de ~5,9 unid. deixava o alvo ATRAS do bot: diff ~pi,
+     * volante cheio + freio = giro/volta na pista. */
+    for (int tries = 0; tries < rd->epoi_count; tries++) {
+        const RacePoint *p = &rd->epoi[k->epoi_idx];
+        const RacePoint *pn =
+            &rd->epoi[epoi_next_of(rd, k->epoi_idx)];
+        float dx = FXF(p->pos[0] - k->pos[0]);
+        float dz = FXF(p->pos[2] - k->pos[2]);
+        float dist = sqrtf(dx * dx + dz * dz);
+        float sx = FXF(pn->pos[0] - p->pos[0]);
+        float sz = FXF(pn->pos[2] - p->pos[2]);
+        float sl = sqrtf(sx * sx + sz * sz) + 0.001f;
+        float passed = (-dx * sx - dz * sz) / sl;
+        /* Fase 16: "passou do plano" so vale perto da rota
+         * (lateral < raio+8). Sem isso, bot longe do alvo (outro
+         * andar/ramo) satisfazia passed>0 p/ dezenas de EPOI
+         * seguidos e o indice saltava meia rota num frame,
+         * pulando checkpoints (t11 cp13, t27 cp32). */
+        float lateral = (-dx * sz + dz * sx) / sl;
+        if (lateral < 0.0f) lateral = -lateral;
+        if (dist > FXF(p->radius) * 0.75f && dist > 5.0f &&
+            (passed <= 0.0f || lateral > FXF(p->radius) + 8.0f))
+            break;
+        k->epoi_idx = epoi_advance(race, rd, k->epoi_idx);
+        k->epoi_timer = 0;
+    }
+    if (++k->epoi_timer > 600) {
+        k->epoi_timer = 0;
+        k->epoi_idx = epoi_advance(race, rd, k->epoi_idx);
+    }
+    /* recuperacao por estagios de contato (original): contato =
+     * quase parado tentando andar; andando bem zera. */
+    {
+        int contact = fx_abs(k->speed) < FX(0.04f) && race->frame > 120;
+        int moving = fx_abs(k->speed) >= FX(0.10f);
+        int stage = f6_ai_recovery_step(&k->recovery, contact, moving,
+                                        race->laps > 3);
+        if (stage == F6_REC_STEER_FLAT) {
+            /* volante p/ achatar contra a parede e sair andando
+             * (sem re: re longa prendia o bot no teste de host) */
+            in->accel = 1;
+            in->steer = (k->epoi_idx & 1) ? FX_ONE : -FX_ONE;
+            if (k->recovery.stage_frames > 60) {
+                in->accel = 0; in->brake = 1; /* re curta no fim */
+            }
+            return;
+        }
+        if (stage == F6_REC_SLOW) {
+            /* limite forcado 0x3000 e pede link anterior (1x) */
+            if (k->ai_limit > 0x3000) k->ai_limit = 0x3000;
+            if (k->recovery.stage_frames == 1)
+                k->epoi_idx = epoi_prev_of(rd, k->epoi_idx);
+        } else if (stage == F6_REC_REQUEST_LINK) {
+            k->epoi_idx = epoi_advance(race, rd, k->epoi_idx);
+            f6_ai_recovery_init(&k->recovery);
+        } else if (stage == F6_REC_RESPAWN &&
+                   k == &race->karts[0]) {
+            /* frente F: jogador via race_ai_input nao teleporta;
+             * pede o proximo link e recomeca a recuperacao */
+            k->epoi_idx = epoi_advance(race, rd, k->epoi_idx);
+            f6_ai_recovery_init(&k->recovery);
+        } else if (stage == F6_REC_RESPAWN) {
+            const RacePoint *p = &rd->epoi[k->epoi_idx];
+            k->pos[0] = p->pos[0]; k->pos[1] = p->pos[1];
+            k->pos[2] = p->pos[2];
+            k->speed = 0; k->vel[0] = k->vel[1] = k->vel[2] = 0;
+            k->ground_y = k->pos[1]; k->airborne = 0; k->air_frames = 0;
+            f6_ai_recovery_init(&k->recovery);
+        }
+    }
+    /* Offset lateral: random walk apos frame 180, 0 no drift.
+     * Fase 15F: no original o passo e' por frame mas o steer e'
+     * DIGITAL (turn left/right com limiar de angulo); aqui o
+     * steer e' analogico rumo ao alvo, entao passo por frame
+     * fazia o alvo lateral pular +-1 unid./frame e o bot
+     * serpenteava. Passo a cada 20 frames (mesma amplitude):
+     * o alvo anda gradual, como o link pos do original. */
+    if ((race->frame + (u32)(k - race->karts) * 7u) % 20u == 0) {
+        s32 rand_fx = (s32)(ai_rand(race) % 8193) - 4096;
+        k->side_offset = f6_ai_side_offset_step(
+            k->side_offset, rand_fx, k->drifting, race->frame);
+    }
+    /* drift pelo valor do EPOI atual (1..4 inicia, 5 libera) */
+    if (rd->epoi_values && k->epoi_idx != k->last_drift_epoi) {
+        int v = rd->epoi_values[k->epoi_idx * 4];
+        int dir = 0, charge = 0;
+        int act = f6_ai_drift_from_epoi(v, &dir, &charge);
+        if (act > 0 && !k->ai_drift_dir) {
+            const RacePoint *p = &rd->epoi[k->epoi_idx];
+            float dx = FXF(k->pos[0] - p->pos[0]);
+            float dz = FXF(k->pos[2] - p->pos[2]);
+            s32 lateral = FX(sqrtf(dx * dx + dz * dz));
+            s32 base_limit = k->ai_limit > 0 ? k->ai_limit : 0x7800;
+            if (ai_roll(race, f6_ai_drift_start_limit(
+                        race->ai_difficulty, k->table_index)) &&
+                f6_ai_drift_can_start(k->speed << 4, base_limit,
+                                      lateral << 4, p->radius << 4)) {
+                k->ai_drift_dir = dir;
+                k->ai_charge_roll = charge;
+                k->ai_charge_won = 0;
+                k->last_drift_epoi = k->epoi_idx;
+            }
+        } else if (act < 0 && k->ai_drift_dir) {
+            k->ai_drift_dir = 0;     /* libera: fisica da o boost */
+            k->last_drift_epoi = k->epoi_idx;
+        }
+    }
+    if (k->ai_drift_dir) {
+        s32 base_limit = k->ai_limit > 0 ? k->ai_limit : 0x7800;
+        if (f6_ai_drift_should_abandon(k->speed << 4, base_limit,
+                                       k->coll_cooldown > 0 &&
+                                       k->speed < FX(0.10f)) ||
+            k->drift_frames > 240)
+            k->ai_drift_dir = 0;
+        if (k->drifting && k->drift_frames == F6_AI_DRIFT_CHARGE_FRAME &&
+            k->ai_charge_roll)
+            k->ai_charge_won = ai_roll(race, f6_ai_drift_charge_limit(
+                race->ai_difficulty, k->table_index));
+    }
+    const RacePoint *p = &rd->epoi[k->epoi_idx];
+    const RacePoint *pn = &rd->epoi[epoi_next_of(rd, k->epoi_idx)];
+    float segx = FXF(pn->pos[0] - p->pos[0]);
+    float segz = FXF(pn->pos[2] - p->pos[2]);
+    float seglen = sqrtf(segx * segx + segz * segz) + 0.001f;
+    fx32 lateral_off = race->frame >= F6_AI_SIDE_OFFSET_START_FRAME
+                       ? fx_mul(k->side_offset, p->radius)
+                       : k->grid_offset;
+    float tx = FXF(p->pos[0]) + (-segz / seglen) * FXF(lateral_off);
+    float tz = FXF(p->pos[2]) + (segx / seglen) * FXF(lateral_off);
+    float dx = tx - FXF(k->pos[0]), dz = tz - FXF(k->pos[2]);
+    fx32 desired = FX(atan2f(-dx, -dz));
+    fx32 diff = angle_wrap(desired - k->yaw);
+    /* Steer proporcional com zona morta pequena (o original e'
+     * digital com limiar; analogico sem zona morta tremia no
+     * centro). Ganho 2 (era 3: saturava a 19 graus e o bot
+     * corrigia em zigue-zague). */
+    fx32 steer = fx_abs(diff) < FX(0.03f) ? 0
+               : fx_clamp(diff * 2, -FX_ONE, FX_ONE);
+    in->steer = steer;
+    in->accel = 1;
+    if (k->ai_drift_dir) {
+        /* Drift do bot: volante no sentido do drift, mas se o
+         * alvo ficou muito fora do eixo (>~65 graus) solta em
+         * vez de girar ate apontar p/ tras (fase 15F). */
+        if (fx_abs(diff) > FX(1.15f)) {
+            k->ai_drift_dir = 0;
+        } else {
+            in->drift = 1;
+            in->steer = k->ai_drift_dir * FX_ONE;
+        }
+    }
+    if (!in->drift && fx_abs(diff) > FX(1.25f) &&
+        k->speed > FX(0.34f)) {
+        /* So freia se realmente apontando p/ fora da rota
+         * (era 0,85 rad: freava em toda curva fechada e o
+         * pelotao empilhava; original reduz o LIMITE de
+         * velocidade com o angulo, nao freia). */
+        in->accel = 0; in->brake = 1;
+    }
+}
+
+/* Fase 16 frente F (Claude rodada 1): expoe a IA real dos bots
+ * p/ o autopilot do tracks_host_test. Ver race.h: kart 0 nao
+ * teleporta na recuperacao. Nao usado pelo jogo. */
+void race_ai_input(Race *race, int kart_idx, RaceInput2 *in)
+{
+    if (!race || !race->data || !in || kart_idx < 0 ||
+        kart_idx >= RACE_KARTS) {
+        if (in) memset(in, 0, sizeof(*in));
+        return;
+    }
+    bot_input(race, &race->karts[kart_idx], in);
+}
+
+void race_start(Race *race, const RaceData *data)
+{
+    /* config de IA/pontos GP pode vir setada pelo main antes */
+    int keep_diff = race->ai_difficulty, keep_gp = race->ai_is_gp;
+    int keep_points[8];
+    memcpy(keep_points, race->gp_points, sizeof(keep_points));
+    memset(race, 0, sizeof(*race));
+    memcpy(race->gp_points, keep_points, sizeof(keep_points));
+    race->data = data;
+    race->countdown = 180; /* 3 s */
+    race->cc = 150; race->param_row = 0;
+    race->active_karts = RACE_KARTS; race->laps = RACE_LAPS;
+    race->items_enabled = 1; race->shell_hit_kart = -1;
+    race->ai_difficulty = keep_diff; race->ai_is_gp = keep_gp;
+    race->ai_rng = 0x4D4B4453u; race->staff_ghost_kart = -1;
+    race->staff_ghost_prev_keys = -1;
+    items_init(&race->items, 0x4D4B4453u, 1);
+    race->item_table = ITEM_TABLE_GP; race->item_events = 0;
+    /* KTPS yaw: frente do kart e' (sin,cos) no original; nossa
+     * convencao e' (-sin,-cos), entao soma 180 graus. Sem isso o
+     * grid nascia de costas p/ a pista (checkpoint 0 nunca cruzava
+     * na maioria das pistas; Figure-8 mascarava). */
+    fx32 yaw = (fx32)(((s64)(data->spawn_yaw_deg + FX(180.0f)) * 25736) / 1474560);
+    fx32 fx_ = -fx_sin(yaw), fz_ = -fx_cos(yaw);
+    fx32 rx = fx_cos(yaw), rz = -fx_sin(yaw);
+    /* grid 2x4 atras do spawn: jogador em 8o (ultimo), bots na frente */
+    for (int i = 0; i < RACE_KARTS; i++) {
+        RaceKart *k = &race->karts[i];
+        int slot = (i == 0) ? 7 : i - 1;
+        int row = slot / 2, col = slot % 2;
+        fx32 back = FX(2.0f) + row * FX(3.2f);
+        fx32 side = col ? FX(2.6f) : FX(-2.6f);
+        k->pos[0] = data->spawn[0] - fx_mul(fx_, back) + fx_mul(rx, side);
+        k->pos[2] = data->spawn[2] - fx_mul(fz_, back) + fx_mul(rz, side);
+        fx32 gy; int surf;
+        k->pos[1] = race_ground(data, k->pos[0], k->pos[2],
+                                data->spawn[1] + FX(4.0f), &gy, &surf)
+                    ? gy : data->spawn[1];
+        k->yaw = yaw; k->move_yaw = yaw;
+        k->ground_y = k->pos[1]; k->air_frames = 0;
+        k->surf_factor_state = FX_ONE;
+        k->lap = 0; k->checkpoint = 0; k->position = slot + 1;
+        k->epoi_idx = 0;
+        k->skill = FX_ONE; /* legado, sem uso na fase 6 */
+        k->grid_offset = side;
+        k->side_offset = 0; /* ratio; grid_offset vale ate frame 180 */
+        k->last_drift_epoi = -1;
+        k->item_held_seen = ITEM_NONE;
+        k->param_row = -1; k->char_row = -1;
+        k->eased_fwd[0] = fx_; k->eased_fwd[1] = 0; k->eased_fwd[2] = fz_;
+        k->ground_normal[1] = FX_ONE;
+        ds_state_init(k);
+        f6_ai_recovery_init(&k->recovery);
+    }
+    /* fase 6: listed = 2 primeiros bots (rivais do grid);
+     * table indices com regra de pontos do GP */
+    {
+        int is_cpu[8], is_listed[8], idx[8];
+        for (int i = 0; i < 8; i++) {
+            is_cpu[i] = i != 0;
+            is_listed[i] = (i == 1 || i == 2);
+            race->karts[i].is_listed = is_listed[i];
+        }
+        f6_ai_assign_table_indices(is_cpu, is_listed, race->gp_points,
+                                   0, race->ai_difficulty,
+                                   &race->ai_rng, idx);
+        for (int i = 0; i < 8; i++) race->karts[i].table_index = idx[i];
+    }
+}
+
+int race_gp_score(const Race *race, int engine)
+{
+    F6GpRaceScoreInput in;
+    if (!race || !race->data) return 0;
+    if (engine < 0 || engine > 2) engine = 2;
+    in.rank_time_frames = race->data->rank_time_frames[engine];
+    if (in.rank_time_frames <= 0) return 0; /* asset antigo */
+    in.elapsed_frames = (int)race->player_finish_frame;
+    in.first_place_frames = race->score_first_frames;
+    in.start_boost = race->score_start_boost;
+    in.mini_turbos = race->score_mini_turbos;
+    in.item_hits_dealt = race->score_item_hits;
+    in.surface_count = race->score_surface;
+    in.course_contacts = race->score_contacts;
+    in.mapobj_hits = race->score_mapobj;
+    in.respawns = race->score_respawns;
+    return f6_gp_race_score(&in);
+}
+
+void race_input_from_ghost_keys(int keys, RaceInput2 *in)
+{
+    memset(in, 0, sizeof(*in));
+    if (keys < 0) return;
+    in->accel = (keys & 1) != 0;
+    in->brake = (keys & 2) != 0;
+    in->drift = (keys & 4) != 0;
+    in->item_use = (keys & 8) != 0;
+    /* horizontal DS: 0x10/0x20; vertical 0x40/0x80 (air tilt) */
+    if (keys & 0x10) in->steer = -FX_ONE;
+    if (keys & 0x20) in->steer = FX_ONE;
+#if defined(GHOST_TILT_SWAP) && GHOST_TILT_SWAP
+    if (keys & 0x40) in->tilt = -1;
+    if (keys & 0x80) in->tilt = 1;
+#else
+    if (keys & 0x40) in->tilt = 1;
+    if (keys & 0x80) in->tilt = -1;
+#endif
+}
+
+void race_place_kart_at_spawn(Race *race, int kart_idx)
+{
+    if (!race || !race->data || kart_idx < 0 || kart_idx >= RACE_KARTS)
+        return;
+    const RaceData *data = race->data;
+    RaceKart *k = &race->karts[kart_idx];
+#if DS15_SPAWN_YAWRAW
+    fx32 yaw = (data->ktps_x && data->ktps_x_count > 0)
+        ? (fx32)(((s64)(data->ktps_x[0].rot[1] + FX(180.0f)) *
+                  25736) / 1474560)
+        : (fx32)(((s64)(data->spawn_yaw_deg + FX(180.0f)) *
+                  25736) / 1474560);
+#else
+    fx32 yaw = (fx32)(((s64)(data->spawn_yaw_deg + FX(180.0f)) * 25736) / 1474560);
+#endif
+#if DS15_SPAWN_POSRAW
+    if (data->ktps_x && data->ktps_x_count > 0) {
+#if DS15_SPAWN_POSRAW_ROUND
+        k->pos[0] = (data->ktps_x[0].pos[0] + 8) >> 4;
+        k->pos[2] = (data->ktps_x[0].pos[2] + 8) >> 4;
+#else
+        k->pos[0] = data->ktps_x[0].pos[0] >> 4;
+        k->pos[2] = data->ktps_x[0].pos[2] >> 4;
+#endif
+    } else {
+        k->pos[0] = data->spawn[0]; k->pos[2] = data->spawn[2];
+    }
+#else
+    k->pos[0] = data->spawn[0]; k->pos[2] = data->spawn[2];
+#endif
+    if (DS12_SPAWN) {
+        /* TT: offset lateral 0x800 mundo = 128 fx modelo ao
+         * longo de -row0 (GetCourseMapKartStartPlacement
+         * MODE_TIME_ATTACK; sinal medido: -right) */
+        k->pos[0] -= fx_mul(fx_cos(yaw), 128);
+        k->pos[2] -= fx_mul(-fx_sin(yaw), 128);
+    }
+    fx32 gy; int surf;
+    k->pos[1] = race_ground(data, k->pos[0], k->pos[2],
+                            data->spawn[1] + FX(4.0f), &gy, &surf)
+                ? gy : data->spawn[1];
+    k->yaw = yaw; k->move_yaw = yaw; k->swing_base_yaw = yaw;
+    k->eased_fwd[0] = -fx_sin(yaw); k->eased_fwd[1] = 0;
+    k->eased_fwd[2] = -fx_cos(yaw);
+    k->ground_normal[0] = 0; k->ground_normal[1] = FX_ONE;
+    k->ground_normal[2] = 0;
+    k->turn_angle = 0; k->turn_ratio = 0; k->vel_len = 0;
+    k->turn_rate_state = 0;
+    k->drifting = 0; k->hopping = 0;
+    k->vel[0] = k->vel[1] = k->vel[2] = 0; k->speed = 0;
+    k->ground_y = k->pos[1]; k->airborne = 0; k->air_frames = 0;
+    k->lap = 0; k->checkpoint = 0; k->finished = 0;
+    k->grid_offset = 0; k->side_offset = 0;
+    k->hit_vel[0] = k->hit_vel[1] = k->hit_vel[2] = 0;
+    k->hit_vel_prev[0] = k->hit_vel_prev[1] = k->hit_vel_prev[2] = 0;
+    k->hit_vel_prev2[0] = k->hit_vel_prev2[1] = k->hit_vel_prev2[2] = 0;
+    k->hit_factor = FX_ONE; k->was_contact = 0;
+    k->ds_init = 0;
+    ds_state_init(k);
+    if (DS14_SPAWNRAW && DS13_SUBPIXEL && data->ktps_x &&
+        data->ktps_x_count > 0) {
+        /* Fase 14: spawn pos_x do KTPS cru fx12 mundo + offset
+         * TT inteiro; y segue o chao (snap no 1o frame). */
+        k->pos_x[0] = data->ktps_x[0].pos[0] -
+                      (DS12_SPAWN ? mul12(fx_cos(yaw), 0x800) : 0);
+        k->pos_x[2] = data->ktps_x[0].pos[2] -
+                      (DS12_SPAWN ? mul12(-fx_sin(yaw), 0x800) : 0);
+        k->pos_x[1] = k->pos[1] << 4;
+        k->pos[0] = k->pos_x[0] >> 4;
+        k->pos[2] = k->pos_x[2] >> 4;
+        for (int a = 0; a < 3; a++) {
+            k->prev_pos_x[a] = k->pos_x[a];
+            k->vel_x[a] = 0;
+        }
+        k->pos_x_sync = 1;
+    } else if (DS13_SUBPIXEL && DS13_SPAWNX && DS12_SPAWN) {
+        /* fase 13: spawn_x com o offset 0x800 mundo inteiro
+         * (pos[] truncava a fracao do offset lateral) */
+        k->pos_x[0] = (data->spawn[0] << 4) -
+                      mul12(fx_cos(yaw), 0x800);
+        k->pos_x[2] = (data->spawn[2] << 4) -
+                      mul12(-fx_sin(yaw), 0x800);
+        k->pos_x[1] = k->pos[1] << 4;
+        k->pos[0] = k->pos_x[0] >> 4;
+        k->pos[2] = k->pos_x[2] >> 4;
+        for (int a = 0; a < 3; a++) {
+            k->prev_pos_x[a] = k->pos_x[a];
+            k->vel_x[a] = 0;
+        }
+        k->pos_x_sync = 1;
+    }
+}
+
+void race_set_kart_identity(Race *race, int kart_idx, int kart_row,
+                            int char_row)
+{
+    if (!race || kart_idx < 0 || kart_idx >= RACE_KARTS) return;
+    if (kart_row >= 0) race->karts[kart_idx].param_row = kart_row;
+    if (char_row >= 0) race->karts[kart_idx].char_row = char_row;
+}
+
+void race_set_time_trial_mushrooms(Race *race, int kart_idx, int n)
+{
+    if (!race || kart_idx < 0 || kart_idx >= RACE_KARTS) return;
+    race->karts[kart_idx].mushrooms = n > 0 ? n : 0;
+}
+
+int race_staff_ghost_attach(Race *race, const u8 *buf, u32 size,
+                            int kart_idx)
+{
+    F6StaffGhostInfo info;
+    if (!race || !race->data || kart_idx < 0 || kart_idx >= RACE_KARTS ||
+        f6_staff_ghost_parse(buf, size, &info) != 0)
+        return -1;
+    race->staff_ghost = buf;
+    race->staff_ghost_size = size;
+    race->staff_ghost_kart = kart_idx;
+    race->staff_ghost_ready = 1;
+    race->staff_ghost_prev_keys = -1;
+    /* identidade do header = linhas dos .bin (CopyKartPhysicalParams
+     * com mKartIndex/mCharacterIndex da entrada do ghost) */
+    race_set_kart_identity(race, kart_idx, info.kart, info.character);
+    race_set_time_trial_mushrooms(race, kart_idx, 3);
+    /* TT: jogador e ghost largam no mesmo ponto KTPS
+     * (GetCourseMapKartStartPlacement MODE_TIME_ATTACK) */
+    race_place_kart_at_spawn(race, kart_idx);
+    return 0;
+}
+
+/* Rev de largada original (AdvanceKartRaceStartBoost): nivel fx12
+ * sobe enquanto A segurado, cai x0xf5c sem A. Decisao no frame
+ * 175 da sequencia (5 antes do GO): >0xf34 heading swing de 120
+ * frames; >0xd9a boost de {8,15,30,50,100} frames por faixa. */
+static void rev_step(RaceKart *k, int accel)
+{
+    if (accel) {
+        fx32 step = k->rev_level < 0 ? 0x52
+                  : k->rev_level > 0x1000 ? 8
+                  : 0x52 - (fx32)(((s64)74 * k->rev_level) >> 12);
+        k->rev_level += step;
+        if (k->rev_level > 0x1000) k->rev_level = 0x1000;
+    } else {
+        k->rev_level = fx_mul(k->rev_level, 0xf5c);
+    }
+}
+static void rev_decide(Race *race, RaceKart *k, int accel, int is_player)
+{
+    static const int boost_frames[5] = {8, 15, 30, 50, 100};
+    if (!accel) return;
+    if (k->rev_level > 0xf34) {
+        k->swing_timer = 120;
+        k->swing_base_yaw = k->yaw;
+        k->start_boost_level = 0;
+    } else if (k->rev_level > 0xd9a) {
+        int tier = k->rev_level < 0xe14 ? 1 : k->rev_level < 0xe7b ? 2
+                 : k->rev_level < 0xecd ? 3 : k->rev_level < 0xf0a ? 4 : 5;
+        k->start_boost_level = tier;
+        k->boost_timer = boost_frames[tier - 1];
+#if DS15_STARTBOOST_NOITEM
+        k->boost_is_item = 0;
+#else
+        k->boost_is_item = 1; /* KART_BOOST_RACE_START */
+#endif
+        if (is_player) race->score_start_boost = 1;
+    }
+}
+
+/* Progresso continuo (fase 5): total de checkpoints cruzados menos
+ * a fracao que falta ate o proximo, pela razao de distancias aos
+ * centros anterior/proximo. Antes era total - dist/400: ao cruzar
+ * um checkpoint o score saltava ~+0,9 de uma vez e a ordem entre
+ * karts perto do mesmo checkpoint invertia sem ninguem passar
+ * ninguem. Terminado fica na frente, na ordem de chegada. */
+float race_kart_progress(const Race *race, const RaceKart *k)
+{
+    if (k->finished) return 1000000.0f - (float)k->finish_frame;
+    if (race->data->cpoi_count <= 0) return (float)-k->position;
+    const RaceData *rd = race->data;
+    const RaceCheckpoint *next = &rd->cpoi[k->checkpoint];
+    const RaceCheckpoint *prev =
+        &rd->cpoi[(k->checkpoint + rd->cpoi_count - 1) % rd->cpoi_count];
+    float kx = FXF(k->pos[0]), kz = FXF(k->pos[2]);
+    float dxn = FXF(next->x1 + next->x2) * 0.5f - kx;
+    float dzn = FXF(next->z1 + next->z2) * 0.5f - kz;
+    float dxp = kx - FXF(prev->x1 + prev->x2) * 0.5f;
+    float dzp = kz - FXF(prev->z1 + prev->z2) * 0.5f;
+    float dn = sqrtf(dxn * dxn + dzn * dzn);
+    float dp = sqrtf(dxp * dxp + dzp * dzp);
+    float frac = (dn + dp) > 0.001f ? dp / (dn + dp) : 0.0f;
+    return (float)(k->lap * rd->cpoi_count + k->checkpoint) - 1.0f + frac;
+}
+
+static float progress_score(Race *race, RaceKart *k)
+{
+    return race_kart_progress(race, k);
+}
+
+/* Olho da camera sem atravessar parede/chao (fase 5). Antes o olho
+ * ficava fixo a 11 unid. atras do kart: encostado na barreira, a
+ * camera entrava na parede/arquibancada e o near plane fatiava a
+ * geometria na tela (video: parede gigante atravessando a pista).
+ * Encurta a distancia (passos de 1/16) ate o segmento kart->olho
+ * nao cruzar parede KCL, o olho ficar a >0,8 unid. das paredes e
+ * >=1,0 acima do chao local. */
+float race_camera_eye(const RaceData *rd, const float kart_pos[3],
+                      float kart_yaw, float dist, float height,
+                      float eye_out[3])
+{
+    float s = sinf(kart_yaw), c = cosf(kart_yaw);
+    int cand_n;
+    const int *cand = grid_candidates(rd, 1, FX(kart_pos[0]),
+                                      FX(kart_pos[2]), &cand_n);
+    for (int step = 16; step >= 4; step--) {
+        float f = step / 16.0f;
+        float eye[3] = { kart_pos[0] + s * dist * f,
+                         kart_pos[1] + height * (0.55f + 0.45f * f),
+                         kart_pos[2] + c * dist * f };
+        int blocked = 0;
+        /* chao sob o olho nao pode estar acima dele */
+        fx32 gy; int surf;
+        if (race_ground(rd, FX(eye[0]), FX(eye[2]),
+                        FX(eye[1] + 2.0f), &gy, &surf) &&
+            FXF(gy) > eye[1] - 1.0f)
+            blocked = 1;
+        for (int ci = 0; ci < cand_n && !blocked; ci++) {
+            const RaceTri *t = &rd->tris[cand ? cand[ci] : ci];
+            if (t->surface != 2) continue;
+            float minx = FXF(t->minx), maxx = FXF(t->maxx);
+            float minz = FXF(t->minz), maxz = FXF(t->maxz);
+            float lox = kart_pos[0] < eye[0] ? kart_pos[0] : eye[0];
+            float hix = kart_pos[0] > eye[0] ? kart_pos[0] : eye[0];
+            float loz = kart_pos[2] < eye[2] ? kart_pos[2] : eye[2];
+            float hiz = kart_pos[2] > eye[2] ? kart_pos[2] : eye[2];
+            if (maxx < lox - 0.8f || minx > hix + 0.8f ||
+                maxz < loz - 0.8f || minz > hiz + 0.8f) continue;
+            float ymax = FXF(t->v[1]);
+            for (int j = 1; j < 3; j++)
+                if (FXF(t->v[j * 3 + 1]) > ymax) ymax = FXF(t->v[j * 3 + 1]);
+            if (ymax < kart_pos[1] + 0.3f) continue; /* mureta baixa */
+            for (int e = 0; e < 3 && !blocked; e++) {
+                int a = e, b = (e + 1) % 3;
+                float ax = FXF(t->v[a * 3]), az = FXF(t->v[a * 3 + 2]);
+                float bx = FXF(t->v[b * 3]), bz = FXF(t->v[b * 3 + 2]);
+                /* olho perto demais do segmento da parede */
+                float ex = bx - ax, ez = bz - az;
+                float el2 = ex * ex + ez * ez;
+                float tt = el2 > 0.0001f
+                    ? ((eye[0] - ax) * ex + (eye[2] - az) * ez) / el2
+                    : 0.0f;
+                if (tt < 0.0f) tt = 0.0f;
+                if (tt > 1.0f) tt = 1.0f;
+                float ddx = eye[0] - (ax + ex * tt);
+                float ddz = eye[2] - (az + ez * tt);
+                if (ddx * ddx + ddz * ddz < 0.8f * 0.8f) {
+                    blocked = 1;
+                    break;
+                }
+                /* segmento kart->olho cruza o segmento da parede */
+                float d1x = eye[0] - kart_pos[0];
+                float d1z = eye[2] - kart_pos[2];
+                float den = d1x * ez - d1z * ex;
+                if (den == 0.0f) continue;
+                float u1 = ((ax - kart_pos[0]) * ez -
+                            (az - kart_pos[2]) * ex) / den;
+                float u2 = ((ax - kart_pos[0]) * d1z -
+                            (az - kart_pos[2]) * d1x) / den;
+                if (u1 > 0.05f && u1 < 1.0f && u2 >= 0.0f && u2 <= 1.0f)
+                    blocked = 1;
+            }
+        }
+        if (!blocked || step == 4) {
+            eye_out[0] = eye[0]; eye_out[1] = eye[1]; eye_out[2] = eye[2];
+            return dist * f;
+        }
+    }
+    eye_out[0] = kart_pos[0]; eye_out[1] = kart_pos[1] + height;
+    eye_out[2] = kart_pos[2];
+    return 0.0f;
+}
+
+void race_step(Race *race, const RaceInput2 *in)
+{
+    /* main atual so seta os campos do ghost: anexa aqui (params do
+     * header, spawn do TT, cogumelos) antes de qualquer frame. */
+    if (race->staff_ghost && !race->staff_ghost_ready &&
+        race->staff_ghost_kart >= 0)
+        race_staff_ghost_attach(race, race->staff_ghost,
+                                race->staff_ghost_size,
+                                race->staff_ghost_kart);
+    if (race->countdown > 0) {
+        /* sequencia original: seq 0/60/120 = 3/2/1, decisao do
+         * boost em 175, GO em 180. O ghost gravado comeca no seq 0
+         * (StartRaceInput) - antes as teclas dele so eram lidas
+         * depois do GO, ~180 frames atrasadas, sem rev/boost. */
+        int seq = 180 - race->countdown;
+        int ghost_keys = -1;
+        if (race->staff_ghost_ready)
+            ghost_keys = f6_staff_ghost_keys_at(race->staff_ghost,
+                                                race->staff_ghost_size,
+                                                (u32)seq);
+#if DS16_GHOST_PREV
+        if (race->staff_ghost_ready)
+            race->staff_ghost_prev_keys = ghost_keys;
+#endif
+        rev_step(&race->karts[0], in->accel);
+        if (race->staff_ghost_ready)
+            rev_step(&race->karts[race->staff_ghost_kart],
+                     ghost_keys > 0 && (ghost_keys & 1));
+        if (seq == 175) {
+            rev_decide(race, &race->karts[0], in->accel, 1);
+            if (race->staff_ghost_ready)
+                rev_decide(race, &race->karts[race->staff_ghost_kart],
+                           ghost_keys > 0 && (ghost_keys & 1), 0);
+            /* bots: sorteio de boost/swing da fase 6 (sem o ghost,
+             * que antes entrava no sorteio como CPU) */
+            for (int i = 1; i < race->active_karts && i < RACE_KARTS; i++) {
+                if (i == race->staff_ghost_kart && race->staff_ghost_ready)
+                    continue;
+                RaceKart *k = &race->karts[i];
+                if (ai_roll(race, f6_ai_start_boost_limit(
+                        race->ai_difficulty, k->table_index))) {
+                    k->start_boost_level = f6_ai_start_boost_level(
+                        race->ai_difficulty, k->is_listed, &race->ai_rng);
+                    k->boost_timer = 15 + k->start_boost_level * 15;
+                } else if (ai_roll(race, f6_ai_start_swing_limit(
+                        race->ai_difficulty, k->table_index))) {
+                    k->swing_timer = 120;
+                    k->swing_base_yaw = k->yaw;
+                }
+            }
+        }
+        race->countdown--;
+        return;
+    }
+    race->frame++;
+    /* rubber-band: recalcula limite de cada CPU a cada 8 frames */
+    if (race->data->ai_param_count == 12) {
+        int engine = race->cc == 50 ? 0 : race->cc == 100 ? 1 : 2;
+        int row = race->ai_is_gp ? engine
+            : (engine + 1) * 3 + race->ai_difficulty;
+        const F6AiParam *par = &race->data->ai_params[row];
+        float prog_h = race_kart_progress(race, &race->karts[0]);
+        int cpu_count = 0;
+        for (int i = 1; i < race->active_karts; i++)
+            if (!(i == race->staff_ghost_kart && race->staff_ghost_ready))
+                cpu_count++;
+        for (int i = 1; i < race->active_karts && i < RACE_KARTS; i++) {
+            /* staff ghost nao e' CPU: sem rubber-band (antes o
+             * limite dele dependia da distancia p/ o jogador) */
+            if (i == race->staff_ghost_kart && race->staff_ghost_ready)
+                continue;
+            RaceKart *k = &race->karts[i];
+            if ((race->frame + (u32)i) % 8 != 0 && k->ai_limit > 0)
+                continue;
+            /* base do kart em fx12 mundo: base_speed modelo <<4,
+             * com escala de cilindrada */
+            int prow = k->param_row >= 0 ? k->param_row
+                                         : race->param_row;
+            const KartParams *kp =
+                (race->data->params && prow >= 0 &&
+                 prow < race->data->param_count)
+                ? &race->data->params[prow] : &default_params;
+            /* fase 10D: base cru exato do GHO1 quando presente */
+            s32 base = (race->data->params_x && prow >= 0 &&
+                        prow < race->data->param_x_count)
+                       ? race->data->params_x[prow].base_speed
+                       : kp->base_speed << 4;
+            if (race->cc == 50) base = fx_mul(base, 0xb33);
+            else if (race->cc == 100) base = fx_mul(base, 0xd9a);
+            if (race->data->cpoi_count <= 0) {
+                /* Frente F: arena sem CPOI nao tem progresso de
+                 * corrida (race_kart_progress = -posicao); o gap
+                 * gigante fazia o f6_ai_speed_limit multiplicar o
+                 * limite por 0,90/0,97 a cada 8 frames ate colapsar
+                 * p/ ~90 (normal ~20480): bots de Battle quase
+                 * parados (b02/b03 dist ~140-180 em 60 s). Sem
+                 * rubber-band: limite = teto base+adicao, o mesmo
+                 * ceiling inicial do f6_ai_speed_limit. */
+                s32 ceiling = base + par->speed_limit_addition;
+                k->ai_limit = ceiling > 0xa000 ? 0xa000 : ceiling;
+                continue;
+            }
+            float dp = race_kart_progress(race, k) - prog_h;
+            int denom = race->data->cpoi_count > 0
+                        ? race->data->cpoi_count : 1;
+            s32 gap = FX(dp / (float)denom);
+            if (gap > 8192) gap = 8192;
+            if (gap < -8192) gap = -8192;
+            int cpu_rank = k->position -
+                (race->karts[0].position < k->position ? 1 : 0);
+            k->ai_limit = f6_ai_speed_limit(
+                par, base, k->ai_limit, cpu_rank, k->table_index,
+                race->active_karts, gap, cpu_count == 1,
+                race->items.karts[i].ink_timer > 0);
+        }
+    }
+    /* cogumelo de TT do jogador (items desligados): borda do botao */
+    if (!race->items_enabled && in->item_use &&
+        !race->player_prev_item && race->karts[0].mushrooms > 0) {
+        race->karts[0].mushrooms--;
+        if (race->karts[0].boost_timer < 90)
+            race->karts[0].boost_timer = 90;
+        race->karts[0].boost_is_item = 1;
+        race->karts[0].events |= RACE_EV_BOOST;
+    }
+    race->player_prev_item = in->item_use;
+    kart_physics(race, &race->karts[0], in, KART_PLAYER);
+    race->shell_hit_kart = -1;
+    for (int i = 1; i < race->active_karts && i < RACE_KARTS; i++) {
+        RaceInput2 bin;
+        int kind = KART_BOT;
+        if (i == race->staff_ghost_kart && race->staff_ghost_ready) {
+            /* frame do ghost = 180 (GO) + frame da corrida - 1 */
+            int keys = f6_staff_ghost_keys_at(race->staff_ghost,
+                                              race->staff_ghost_size,
+                                              DS15_GHOST_OFF + race->frame);
+            int prev = race->staff_ghost_prev_keys;
+            race_input_from_ghost_keys(keys, &bin);
+            /* bordas de direcao p/ carga do mini-turbo (so bordas
+             * contam no original; sem isto o ghost nunca carregava) */
+            if (keys >= 0 && prev >= 0) {
+                int left_edge = (keys & 0x20) && !(prev & 0x20);
+                int right_edge = (keys & 0x10) && !(prev & 0x10);
+                if (left_edge && !right_edge) bin.steer_pressed = 1;
+                else if (right_edge && !left_edge) bin.steer_pressed = -1;
+                /* cogumelo de TT na borda do L/X */
+                if ((keys & 8) && !(prev & 8) &&
+                    race->karts[i].mushrooms > 0) {
+                    race->karts[i].mushrooms--;
+                    if (race->karts[i].boost_timer < 90)
+                        race->karts[i].boost_timer = 90;
+#if DS15_MUSH_NOITEM
+                    race->karts[i].boost_is_item = 0;
+#else
+                    race->karts[i].boost_is_item = 1;
+#endif
+                }
+            }
+            race->staff_ghost_prev_keys = keys;
+            kind = KART_GHOST;
+        } else {
+            bot_input(race, &race->karts[i], &bin);
+        }
+        kart_physics(race, &race->karts[i], &bin, kind);
+    }
+    /* contadores de score do jogador (fase 6) */
+    if (race->karts[0].position == 1 && !race->karts[0].finished)
+        race->score_first_frames++;
+    if (race->karts[0].surface_group >= 2 &&
+        race->karts[0].surface_group <= 7 &&
+        !race->karts[0].airborne)
+        race->score_surface++;
+    if (race->karts[0].events & RACE_EV_COLLISION)
+        race->score_contacts++;
+    /* Itens completos + roleta fiel (fase 5, items.c): todos os
+     * karts pegam caixa, bots usam, efeitos/hits viram fisica. */
+    {
+        ItemWorldView world;
+        memset(&world, 0, sizeof(world));
+        world.active_karts = race->active_karts;
+        for (int i = 0; i < RACE_KARTS; i++) {
+            RaceKart *k = &race->karts[i];
+            world.pos[i][0] = k->pos[0];
+            world.pos[i][1] = k->pos[1];
+            world.pos[i][2] = k->pos[2];
+            world.yaw[i] = k->yaw;
+            world.position[i] = k->position;
+        }
+        int ev = 0;
+        if (race->items_enabled) {
+            for (int i = 0; i < race->data->itembox_count &&
+                            i < RACE_MAX_IPOI; i++) {
+                /* Original (item_box.c): framesSinceHit 0..128;
+                 * some ate 64, fade-in 64..128, flag de colisao
+                 * limpa apos 96. Timer aqui = 128-framesSinceHit:
+                 * colide de novo com timer <= 32. */
+                if (race->ipoi_timer[i] > 32) {
+                    race->ipoi_timer[i]--;
+                    continue;
+                }
+                if (race->ipoi_timer[i] > 0) race->ipoi_timer[i]--;
+                for (int j = 0; j < race->active_karts; j++) {
+                    RaceKart *k = &race->karts[j];
+                    const RacePoint *box = &race->data->itembox[i];
+                    fx32 dx = k->pos[0] - box->pos[0];
+                    fx32 dz = k->pos[2] - box->pos[2];
+                    fx32 dy = k->pos[1] - box->pos[1];
+                    /* raio do kind 0xa000 mundo = 0,625 modelo +
+                     * raio do kart ~0,5, vezes a escala da caixa;
+                     * Y evita pegar caixa de ponte acima/abaixo */
+                    fx32 rr = fx_mul(FX(1.2f), box->radius);
+                    if (fx_mul(dx, dx) + fx_mul(dz, dz) >=
+                            fx_mul(rr, rr) ||
+                        dy > FX(2.5f) || dy < FX(-2.5f))
+                        continue;
+                    ItemPickCtx ctx;
+                    memset(&ctx, 0, sizeof(ctx));
+                    ctx.table = (ItemTableKind)race->item_table;
+                    ctx.is_cpu = j != 0;
+                    ctx.rank = (race->item_table == ITEM_TABLE_BALLOON ||
+                                race->item_table == ITEM_TABLE_SHINE)
+                        ? 2 : k->position;
+                    ctx.kart_variant = 1;
+                    ctx.held_is_triple =
+                        race->items.karts[j].held_count > 1;
+                    int e = items_box_touched(&race->items, j, &ctx, 0);
+                    if (e) {
+                        ev |= e;
+                        race->ipoi_timer[i] = 128; /* volta em 128f (original) */
+                        if (j == 0) k->events |= RACE_EV_ITEM;
+                        break;
+                    }
+                }
+            }
+            /* jogador: apertar durante a roleta para mais cedo;
+             * com item na mao, usa (frente padrao). */
+            if (in->item_use) {
+                if (race->items.karts[0].roulette.state != ROULETTE_IDLE)
+                    items_roulette_press(&race->items.karts[0].roulette);
+                else
+                    ev |= items_use(&race->items, 0, 1, &world);
+            }
+            /* bots usam item pela regra original (fase 6):
+             * timer sorteado ao pegar + direcao por rank/alvo */
+            for (int j = 1; j < race->active_karts; j++) {
+                RaceKart *bk = &race->karts[j];
+                int held = (int)race->items.karts[j].held;
+                if (held != bk->item_held_seen) {
+                    bk->item_held_seen = held;
+                    bk->item_hold_target = held == ITEM_NONE ? 0
+                        : f6_ai_item_hold_frames(held,
+                            race->ai_difficulty, &race->ai_rng);
+                    race->items.karts[j].bot_hold_frames = 0;
+                }
+                if (held == ITEM_NONE ||
+                    race->items.karts[j].roulette.state != ROULETTE_IDLE)
+                    continue;
+                if (held == ITEM_GOLD_MUSHROOM &&
+                    race->items.karts[j].gold_timer > 0) {
+                    if (race->items.karts[j].boost_timer < 30)
+                        ev |= items_use(&race->items, j, 1, &world);
+                    continue;
+                }
+                if (race->items.karts[j].bot_hold_frames <
+                    bk->item_hold_target)
+                    continue;
+                /* alvo Hard: frente/tras por rank */
+                int target_dir = 0;
+                if (race->ai_difficulty == F6_AI_HARD) {
+                    int ranks[8]; s32 dist2[8], dot[8];
+                    fx32 fxv = -fx_sin(bk->yaw), fzv = -fx_cos(bk->yaw);
+                    for (int m = 0; m < 8; m++) {
+                        fx32 dx = race->karts[m].pos[0] - bk->pos[0];
+                        fx32 dz = race->karts[m].pos[2] - bk->pos[2];
+                        ranks[m] = race->karts[m].position;
+                        /* escala original: mundo fx12; modelo<<4,
+                         * dist2 em fx12 do mundo */
+                        dist2[m] = (fx_mul(dx, dx) + fx_mul(dz, dz)) << 4;
+                        dot[m] = fx_mul(dx, fxv) + fx_mul(dz, fzv);
+                        if (dot[m] > 4096) dot[m] = 4096;
+                    }
+                    int t = f6_ai_hard_target(j, ranks, dist2, dot,
+                                              race->active_karts);
+                    if (t >= 0)
+                        target_dir = ranks[t] < ranks[j] ? 1 : -1;
+                }
+                int dir = f6_ai_item_direction(held, bk->position,
+                    race->active_karts, race->ai_difficulty, target_dir);
+                ev |= items_use(&race->items, j, dir, &world);
+            }
+        }
+        ev |= items_step(&race->items, &world);
+        race->item_events = ev;
+        /* hits -> spin fisico + Battle/Mission le shell_hit_kart */
+        for (int h = 0; h < race->items.hit_count; h++) {
+            int v = race->items.hit_victim[h];
+            if (v >= 0 && v < RACE_KARTS) {
+                race->karts[v].spin_timer = 90;
+                race->karts[v].speed =
+                    fx_mul(race->karts[v].speed, FX(0.25f));
+                race->shell_hit_kart = v;
+                if (race->items.hit_attacker[h] == 0)
+                    race->score_item_hits++;
+            }
+        }
+        /* sincroniza HUD/legado */
+        for (int i = 0; i < RACE_KARTS; i++) {
+            RaceKart *k = &race->karts[i];
+            ItemRouletteHud rh;
+            items_roulette_hud(&race->items, i, &rh);
+            k->item_id = (int)race->items.karts[i].held;
+            if (k->item_id == ITEM_NONE && k->mushrooms > 0)
+                k->item_id = ITEM_MUSHROOM; /* TT: cogumelos na mao */
+            k->item = k->item_id == ITEM_MUSHROOM ? 1
+                    : k->item_id == ITEM_NONE ? 0 : 2;
+            k->roulette_running = rh.running;
+            k->roulette_upper = (int)rh.upper;
+            k->roulette_lower = (int)rh.lower;
+            k->roulette_scroll = rh.scroll_y_px;
+            if (race->items.karts[i].spin_timer > 0 &&
+                k->spin_timer <= 0)
+                k->spin_timer = race->items.karts[i].spin_timer;
+        }
+    }
+    /* posicoes 1..8 por progresso (volta/checkpoint/distancia) */
+    float score[RACE_KARTS];
+    for (int i = 0; i < RACE_KARTS; i++)
+        score[i] = progress_score(race, &race->karts[i]);
+    for (int i = 0; i < RACE_KARTS; i++) {
+        int pos = 1;
+        for (int j = 0; j < race->active_karts && j < RACE_KARTS; j++)
+            if (j != i && (score[j] > score[i] ||
+                           (score[j] == score[i] && j < i))) pos++;
+        race->karts[i].position = pos;
+    }
+    if (race->karts[0].finished && !race->player_finished) {
+        race->player_finished = 1;
+        race->player_finish_frame = race->frame;
+    }
+}

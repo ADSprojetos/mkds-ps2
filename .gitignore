@@ -1,0 +1,23 @@
+# Generated assets and ROMs — never commit Nintendo data
+assets/
+*.nds
+*.iso
+*.mk2m
+*.mk2r
+*.mk2a
+*.mk2u
+*.mk2f
+*.mk2o
+*.mk2c
+*.gho
+*.prm
+*.rar
+*.zip
+
+# Build outputs
+*.elf
+*.o
+*.a
+build/
+__pycache__/
+*.pyc

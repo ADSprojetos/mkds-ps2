@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" font-family="sans-serif">
+<rect width="920" height="430" fill="#101418"/>
+<text x="24" y="34" fill="#fff" font-size="20" font-weight="bold">MKDS-PS2 — orçamento de memória</text>
+<text x="24" y="66" fill="#9fd" font-size="14">RAM EE 32 MB</text>
+<g font-size="11" fill="#000">
+<rect x="24" y="76" width="110" height="44" fill="#7fb2e5"/><text x="30" y="102">kernel+ELF 4M</text>
+<rect x="134" y="76" width="165" height="44" fill="#8fd18f"/><text x="140" y="102">lógica do jogo 6M</text>
+<rect x="299" y="76" width="165" height="44" fill="#f2c879"/><text x="305" y="102">pista+KCL/NKM 6M</text>
+<rect x="464" y="76" width="110" height="44" fill="#e59a7f"/><text x="470" y="102">karts/itens 4M</text>
+<rect x="574" y="76" width="110" height="44" fill="#c49ae0"/><text x="580" y="102">texturas RAM 4M</text>
+<rect x="684" y="76" width="55" height="44" fill="#7fd1c8"/><text x="688" y="102">áudio 2M</text>
+<rect x="739" y="76" width="55" height="44" fill="#d8d8d8"/><text x="743" y="102">HUD/save 2M</text>
+<rect x="794" y="76" width="102" height="44" fill="#666"/><text x="800" y="102" fill="#fff">folga 4M</text>
+</g>
+<text x="24" y="158" fill="#9fd" font-size="14">VRAM GS 4 MB — 640x448i CT32 double buffer + Z16</text>
+<g font-size="11" fill="#000">
+<rect x="24" y="168" width="470" height="44" fill="#7fb2e5"/><text x="30" y="194">framebuffer x2 ≈ 2.188 KB</text>
+<rect x="494" y="168" width="118" height="44" fill="#8fd18f"/><text x="500" y="194">Z16 ≈ 547 KB</text>
+<rect x="612" y="168" width="236" height="44" fill="#f2c879"/><text x="618" y="194">texturas PSMT8 ≈ 1.100 KB</text>
+<rect x="848" y="168" width="48" height="44" fill="#d8d8d8"/><text x="852" y="194">fontes</text>
+</g>
+<text x="24" y="250" fill="#9fd" font-size="14">RAM SPU2 2 MB — áudio SDAT via audsrv/libsd</text>
+<g font-size="11" fill="#000">
+<rect x="24" y="260" width="525" height="44" fill="#c49ae0"/><text x="30" y="286">instrumentos SDAT ≈ 1.200 KB</text>
+<rect x="549" y="260" width="219" height="44" fill="#7fd1c8"/><text x="555" y="286">SFX ≈ 500 KB</text>
+<rect x="768" y="260" width="128" height="44" fill="#d8d8d8"/><text x="774" y="286">stream/reverb</text>
+</g>
+<text x="24" y="348" fill="#ccc" font-size="13">Assets externos (mass:/mc0:/host:), extraídos no PC da ROM do usuário. Sem rede/WFC.</text>
+<text x="24" y="374" fill="#ccc" font-size="13">HUD 4:3: Item Box sup. esq. · TIME/LAP sup. dir. · posição inf. esq. · minimapa inf. dir. (SELECT)</text>
+</svg>
