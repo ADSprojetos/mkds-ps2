@@ -9677,6 +9677,72 @@ float race_camera_eye(const RaceData *rd, const float kart_pos[3],
     return 0.0f;
 }
 
+/* Fase 18: item x MapObj (antes atravessava tudo que nao fosse
+ * kart; o ricochete do verde ja era responsabilidade do race.c
+ * no comentario de items.h). Esfera XZ pelo extent de colisao
+ * (modelo), posicao prevista pos+vel, antes do items_step.
+ * Verde ricocheteia; vermelho/espinhoso morrem no solido;
+ * banana/fake so em voo rapido; bob-omb detona (life=1).
+ * Smashaveis NAO quebram por casco nesta versao (sem fonte no
+ * repo p/ afirmar 1:1 -- limite documentado). */
+static void item_mapobj_collide(Race *race)
+{
+    for (int oi = 0; oi < ITEM_MAX_OBJECTS; oi++) {
+        ItemObject *o = &race->items.objects[oi];
+        if (o->kind == OBJ_NONE || o->kind == OBJ_BLOOPER ||
+            o->kind == OBJ_BOO) continue;
+        if (o->hit_cooldown > 0) { o->hit_cooldown--; continue; }
+        float px = FXF(o->pos[0] + o->vel[0]);
+        float py = FXF(o->pos[1] + o->vel[1]);
+        float pz = FXF(o->pos[2] + o->vel[2]);
+        float spd = sqrtf(FXF(o->vel[0]) * FXF(o->vel[0]) +
+                          FXF(o->vel[2]) * FXF(o->vel[2]));
+        if ((o->kind == OBJ_BANANA || o->kind == OBJ_FAKE_BOX) &&
+            spd < 0.2f) continue;
+        for (int i = 0; i < race->mapobj_count; i++) {
+            const RaceMapObj *mo = &race->mapobj[i];
+            if (!mo->visible || mo->disabled || mo->shape == 0)
+                continue;
+            int kind = mo->kind;
+            if (kind == 101 || kind == 201 || kind == 13 ||
+                (kind >= 202 && kind <= 209)) continue;
+            float mx = mo->pos[0] / 65536.0f;
+            float my = mo->pos[1] / 65536.0f;
+            float mz = mo->pos[2] / 65536.0f;
+            float rx = mo->extent[0] / 65536.0f;
+            float rz = mo->extent[2] ? mo->extent[2] / 65536.0f : rx;
+            float r = (rx > rz ? rx : rz) + 0.4f;
+            if (r < 0.5f) continue;
+            float dx = px - mx, dz = pz - mz;
+            if (dx * dx + dz * dz > r * r) continue;
+            float ry = mo->extent[1] ? mo->extent[1] / 65536.0f : 2.0f;
+            if (py < my - ry - 1.0f || py > my + ry + 2.0f) continue;
+            /* hit */
+            if (o->kind == OBJ_GREEN_SHELL) {
+                float d = sqrtf(dx * dx + dz * dz);
+                float nx = d > 0.001f ? dx / d : 1.0f;
+                float nz = d > 0.001f ? dz / d : 0.0f;
+                float vx = FXF(o->vel[0]), vz = FXF(o->vel[2]);
+                float dot = vx * nx + vz * nz;
+                if (dot < 0.0f) {
+                    vx -= 2.0f * dot * nx;
+                    vz -= 2.0f * dot * nz;
+                    o->vel[0] = FX(vx); o->vel[2] = FX(vz);
+                }
+                o->pos[0] = FX(mx + nx * (r + 0.1f));
+                o->pos[2] = FX(mz + nz * (r + 0.1f));
+                o->hit_cooldown = 8;
+            } else if (o->kind == OBJ_BOBOMB) {
+                if (o->life > 1) o->life = 1;
+                o->hit_cooldown = 8;
+            } else {
+                o->kind = OBJ_NONE; /* vermelho/espinhoso/banana/fake */
+            }
+            break;
+        }
+    }
+}
+
 void race_step(Race *race, const RaceInput2 *in)
 {
     /* main atual so seta os campos do ghost: anexa aqui (params do
@@ -9983,6 +10049,7 @@ void race_step(Race *race, const RaceInput2 *in)
                 ev |= items_use(&race->items, j, dir, &world);
             }
         }
+        item_mapobj_collide(race); /* fase 18 */
         ev |= items_step(&race->items, &world);
         race->item_events = ev;
         /* hits -> spin fisico + Battle/Mission le shell_hit_kart */

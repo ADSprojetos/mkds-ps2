@@ -290,8 +290,10 @@ static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
     u8 a = v->a;
     if (s_env.alpha_scale > 0.0f && s_env.alpha_scale < 1.0f)
         a = (u8)(a * s_env.alpha_scale);
-    if (v->fog_on && v->fog_d > 0.0f) {
-        float f = v->fog_d / 127.0f;
+    if (v->fog_on && v->fog_d + fog_bias > 0.0f) {
+        /* Fase 18: mesmo vies minimax do F tambem no alpha. */
+        float f = (v->fog_d + fog_bias) / 127.0f;
+        if (f > 1.0f) f = 1.0f;
         float fa = s_env.fog_alpha * (128.0f / 31.0f);
         a = (u8)(a + (fa - a) * f + 0.5f);
     }
@@ -309,8 +311,7 @@ static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
          * tem lista STQ com fog, mas o PRIM dele ja leva o FGE.
          * Vertice sem fog num range com fog (cache entre ranges)
          * leva F=255 em vez de herdar o F do vertice anterior. */
-        /* Fase 17: vies minimax por triangulo (emit_tri) so no F;
-         * o alpha acima segue a densidade exata do vertice. */
+        /* Vies minimax por triangulo (f17) no F e no alpha (f18). */
         int f = v->fog_on ? mesh_fog_gs_f(v->fog_d + fog_bias) : 255;
         o->xyz2.xyz.z = (u32)iz | ((u32)f << 24);
         o->xyz2.tag = GS_XYZF2;

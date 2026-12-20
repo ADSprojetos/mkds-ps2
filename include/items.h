@@ -206,6 +206,7 @@ typedef struct {
     s32 vel[3];             /* fx32 por frame */
     int life;               /* frames restantes (fuse/vida) */
     int armed;              /* bob-omb: contando p/ explodir */
+    int hit_cooldown;       /* fase 18: anti re-colisao MapObj */
 } ItemObject;
 
 /* Entrada por frame que o race.c fornece (posicoes do RaceKart). */

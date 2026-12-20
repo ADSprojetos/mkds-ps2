@@ -279,18 +279,17 @@ static const char *audsrv_file_paths[] = {
 /* Sobe as amostras de um MK2A p/ o SPU2 (thread de audio).
  * append=0: residencia nova (apos adpcm_init); append=1: vozes
  * depois da pista, sem reiniciar o alocador SPU2. */
-static int upload_samples(const u8 *buf, unsigned int size, int append)
+static int upload_samples_locked(const u8 *buf, unsigned int size, int append)
 {
-    /* Mutex (fase 14): vozes (extra) e troca de pista nao podem
-     * disputar up_buf/samples ao mesmo tempo. */
-    while (upload_busy) DelayThread(1000);
-    upload_busy = 1;
+    /* Fase 18: chamador ja segura upload_busy (mutex cobre
+     * adpcm_init + upload; antes o reset da SPU2 ficava fora e
+     * um reload perdedor podia resetar depois do vencedor:
+     * ready=1, diag ok, silencio total). */
     audsrv_set_volume(100);
     int n = rd16(buf + 6);
     u32 ofs_table = rd32(buf + 8);
     if (ofs_table + (u32)n * 32 > size) {
         set_diag("audio: tabela MK2A invalida - sem som");
-        upload_busy = 0;
         return -1;
     }
     if (!append) sample_count = 0;
@@ -335,7 +334,6 @@ static int upload_samples(const u8 *buf, unsigned int size, int append)
                      falhas, route_used, sample_count);
             if (!diag_shown) diag_show = 480;
         }
-        upload_busy = 0;
         return sample_count;
     }
     last_falhas = falhas;
@@ -351,8 +349,15 @@ static int upload_samples(const u8 *buf, unsigned int size, int append)
     else
         set_diag("audio: nenhuma amostra subiu (rota %d, %d falhas)",
                  route_used, falhas);
-    upload_busy = 0;
     return sample_count;
+}
+static int upload_samples(const u8 *buf, unsigned int size, int append)
+{
+    while (upload_busy) DelayThread(1000);
+    upload_busy = 1;
+    int r = upload_samples_locked(buf, size, append);
+    upload_busy = 0;
+    return r;
 }
 
 static void audio_thread(void *arg)
@@ -453,8 +458,11 @@ static void audio_thread(void *arg)
         }
     }
 
-    /* So uma rota entra no init/upload. */
-    if (claimed_init) { ExitDeleteThread(); return; }
+    /* So uma rota entra no init/upload (fase 18: claim sob o
+     * mesmo mutex do upload, sem check-then-set solto). */
+    while (upload_busy) DelayThread(1000);
+    upload_busy = 1;
+    if (claimed_init) { upload_busy = 0; ExitDeleteThread(); return; }
     claimed_init = 1;
     route_used = rota;
     set_diag("audio: rota %d/3 audsrv_init (id=%d mod_res=%d)...",
@@ -463,6 +471,7 @@ static void audio_thread(void *arg)
     if (ret != 0) {
         set_diag("audio: audsrv_init falhou (ret=%d %s) - sem som",
                  ret, audsrv_get_error_string());
+        upload_busy = 0;
         audio_fail(rota, gen);
         return;
     }
@@ -470,10 +479,13 @@ static void audio_thread(void *arg)
     ret = audsrv_adpcm_init();
     if (ret != 0) {
         set_diag("audio: adpcm_init falhou (ret=%d) - sem som", ret);
+        upload_busy = 0;
         audio_fail(rota, gen);
         return;
     }
-    if (upload_samples(buf, size, 0) < 0) { audio_fail(rota, gen); return; }
+    int up = upload_samples_locked(buf, size, 0);
+    upload_busy = 0;
+    if (up < 0) { audio_fail(rota, gen); return; }
     drain_extra_queue(gen);
     ExitDeleteThread();
 }
@@ -492,14 +504,20 @@ static void audio_reload_thread(void *arg)
     memset(loop_channel_playing, 0, sizeof(loop_channel_playing));
     for (int i = 0; i < 8; i++) loop_last_vol[i] = -1;
     set_diag("audio: trocando musica da pista...");
+    /* Fase 18 (B1): serializa reset+upload e confere a geracao
+     * ANTES do adpcm_init. Reload perdedor sai sem tocar na SPU2. */
+    while (upload_busy) DelayThread(1000);
+    upload_busy = 1;
+    if (gen != generation) { upload_busy = 0; ExitDeleteThread(); return; }
     int ret = audsrv_adpcm_init();
     if (ret != 0) {
         set_diag("audio: adpcm_init na troca falhou (ret=%d) - sem som", ret);
         ready = 0; audio_state = AUDIO_FALHOU;
+        upload_busy = 0;
         ExitDeleteThread(); return;
     }
-    if (gen != generation) { ExitDeleteThread(); return; }
-    upload_samples(g_reload_buf, g_reload_size, 0);
+    upload_samples_locked(g_reload_buf, g_reload_size, 0);
+    upload_busy = 0;
     drain_extra_queue(gen);
     ExitDeleteThread();
 }

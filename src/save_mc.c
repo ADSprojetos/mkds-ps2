@@ -141,6 +141,12 @@ static int deserialize_v2(MkdsSave *out, const u8 *buf, u32 size)
     memcpy(out->tt_kart, buf + 440, 32);
     memcpy(out->emblem, buf + 472, 512);
     memcpy(out->options, buf + 984, 8);
+    /* Fase 18: clamp -- save de build intermediaria com
+     * options[0]=0 deixava a musica muda p/ sempre (vol 0). */
+    if (out->options[0] > 10) out->options[0] = 8;
+    if (out->options[1] > 10) out->options[1] = 8;
+    if (out->options[2] > 2) out->options[2] = 0;
+    if (out->options[3] > 1) out->options[3] = 1;
     out->last_mode = buf[992]; out->last_cc = buf[993];
     out->last_char = buf[994]; out->last_kart = buf[995];
     out->checksum = get_u32(buf + total - 4);

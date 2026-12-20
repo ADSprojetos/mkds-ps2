@@ -317,6 +317,16 @@ static const char *menu_music_file(int *idx)
 static void menu_music_update(void)
 {
     audio_set_music_volume_pct(save.options[0] * 10);
+    /* Fase 18: falha de audio nao e terminal na sessao -- apos
+     * 10 s, limpa o nome residente e redispara (antes um soluco
+     * de RPC deixava o jogo mudo ate trocar de tela/pista). */
+    static int audio_retry_cooldown = 0;
+    if (audio_status() == AUDIO_FALHOU) {
+        if (--audio_retry_cooldown <= 0) {
+            cur_audio_name[0] = 0;
+            audio_retry_cooldown = 600;
+        }
+    } else audio_retry_cooldown = 600;
     int idx = 0;
     const char *want = menu_music_file(&idx);
     if (!want || !audio_buf) return;
@@ -1047,17 +1057,15 @@ static void voice_at_kart(int i, int offset)
  * kart parecia flutuar ("sombra errado"). Elipse escura no chao
  * (ground_y), tamanho do footprint visual, alpha 13/31, encolhe
  * e some com a altura. Projetada a mao (fan de 10 tris). */
-static void draw_kart_shadow(const MeshCamera *cam, const RaceKart *k)
+static void draw_blob_shadow(const MeshCamera *cam, float px, float pz,
+                             float gy, float h, float yaw,
+                             float rad_x, float rad_z)
 {
-    float px = FXF(k->pos[0]), pz = FXF(k->pos[2]);
-    float gy = FXF(k->ground_y);
-    float h = FXF(k->pos[1]) - gy;
     if (h < 0.0f) h = 0.0f;
     if (h > 6.0f) return;
     float shrink = 1.0f - h * 0.08f;
     int alpha = (int)(54.0f * (1.0f - h / 6.0f));
     if (alpha < 4) return;
-    float yaw = FXF(k->yaw);
     float fx = -sinf(yaw), fz = -cosf(yaw);   /* frente */
     float rx = cosf(yaw), rz = -sinf(yaw);    /* direita */
     float focal = (cam->height * 0.5f) /
@@ -1066,8 +1074,8 @@ static void draw_kart_shadow(const MeshCamera *cam, const RaceKart *k)
     int iz[11];
     for (int i = 0; i < 11; i++) {
         float a = (i % 10) * 0.6283185f;
-        float lx = cosf(a) * 1.55f * shrink;
-        float lz = sinf(a) * 2.35f * shrink;
+        float lx = cosf(a) * rad_x * shrink;
+        float lz = sinf(a) * rad_z * shrink;
         float wx = px + rx * lx + fx * lz;
         float wz = pz + rz * lx + fz * lz;
         float wy = gy + 0.06f;
@@ -1100,6 +1108,53 @@ static void draw_kart_shadow(const MeshCamera *cam, const RaceKart *k)
                                sx[i + 1], sy[i + 1], iz[i + 1], col);
 }
 
+
+static void draw_kart_shadow(const MeshCamera *cam, const RaceKart *k)
+{
+    draw_blob_shadow(cam, FXF(k->pos[0]), FXF(k->pos[2]),
+                     FXF(k->ground_y), FXF(k->pos[1]) - FXF(k->ground_y),
+                     FXF(k->yaw), 1.55f, 2.35f);
+}
+
+/* Fase 18: sombras blob dos MapObj (mesmo caminho/alpha da do
+ * kart, sem VRAM nova). Raio do extent de colisao (modelo),
+ * clamp; exclui caixa/plataforma/agua/sol e shape 0 sem extent.
+ * Cull 180 + teto de 48 blobs/frame protegem EE/DMA (cada blob
+ * = 10 primitivas GIF). Chao via KCL sob o objeto. */
+static void draw_mapobj_shadows(const MeshCamera *cam)
+{
+    int drawn = 0;
+    for (int i = 0; i < race.mapobj_count && drawn < 48; i++) {
+        const RaceMapObj *mo = &race.mapobj[i];
+        if (!mo->visible || mo->alpha <= 0) continue;
+        int kind = mo->kind;
+        if (kind == 101 || kind == 201 || kind == 13 ||
+            kind == 429 || kind == 344 ||
+            (kind >= 202 && kind <= 209)) continue;
+        float px = mo->pos[0] / 65536.0f;
+        float pz = mo->pos[2] / 65536.0f;
+        float py = mo->pos[1] / 65536.0f;
+        float dx = px - cam->pos[0], dz = pz - cam->pos[2];
+        if (dx * dx + dz * dz > 180.0f * 180.0f) continue;
+        float rx = mo->extent[0] / 65536.0f;
+        float rz = mo->extent[2] ? mo->extent[2] / 65536.0f : rx;
+        if (rx < 0.3f && rz < 0.3f) continue;
+        if (rx < 0.3f) rx = 0.3f;
+        if (rz < 0.3f) rz = 0.3f;
+        if (rx > 6.0f) rx = 6.0f;
+        if (rz > 6.0f) rz = 6.0f;
+        fx32 gy; int surf;
+        if (!race_ground(&rd, mo->pos[0] >> 4, mo->pos[2] >> 4,
+                         (mo->pos[1] >> 4) + FX(20.0f), &gy, &surf))
+            continue;
+        float gyf = FXF(gy);
+        float h = py - gyf;
+        if (h < 0.0f) h = 0.0f;
+        float yaw = mo->rot_deg[1] * 3.14159265f / 180.0f;
+        draw_blob_shadow(cam, px, pz, gyf, h, yaw, rx, rz);
+        drawn++;
+    }
+}
 
 /* Fase 17 frente MapObj: desenho a partir do estado
  * (race.mapobj + pools). Monta instancias SCENE_MAPOBJ_STATE por
@@ -3010,6 +3065,7 @@ int main(int argc, char *argv[])
                                    (int)(race.frame % (u32)frames));
         }
         scene_draw(&track_scene, g_gs, &ident, &cam, &stats);
+        draw_mapobj_shadows(&cam); /* fase 18: antes dos modelos */
         env.fog_force = MESH_FOG_MATERIAL; mesh_set_env(&env);
         for (int ki = 0; ki < STATIC_MAPOBJ_KINDS && ki < 128; ki++)
             if (mapobj_count[ki] > 0)
