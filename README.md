@@ -1,6 +1,6 @@
 # MKDS-PS2 — Mario Kart DS, native on PlayStation 2
 
-> **⚠️ Highly experimental.** This is an early test build by a beginner, built with AI assistance and tested on real hardware. Expect bugs, rough edges and frequent changes. Feedback and help are very welcome.
+> **⚠️ Highly experimental.** This is an early test build by a Systems Analysis and Development student, built with AI assistance and tested on real hardware. Expect bugs, rough edges and frequent changes. Feedback and help are very welcome.
 
 A native, 100% offline port of **Mario Kart DS** for real PlayStation 2 hardware — no DS emulator. The game logic is rewritten in C for the PS2 Emotion Engine, using the Mario Kart DS decompilation and recompilation projects as specification, and every asset (tracks, karts, menus, music, voices) is generated on your own PC from your own European ROM dump.
 
