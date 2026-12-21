@@ -786,7 +786,8 @@ void audio_engine(int on, int volume_pct)
      * So manda quando o volume muda de verdade (>=4) ou liga/
      * desliga -- o ouvido nao percebe, o frame agradece. */
     int vol = on ? volume_pct : 0;
-    if (engine_playing && (vol == 0 || engine_last_vol < 0 ||
+    if (engine_playing && (engine_last_vol < 0 ||
+                           (vol == 0 && engine_last_vol != 0) ||
                            vol - engine_last_vol >= 4 || engine_last_vol - vol >= 4)) {
         audsrv_adpcm_set_volume_and_pan(CH_ENGINE, vol, 0);
         engine_last_vol = vol;
