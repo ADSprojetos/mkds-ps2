@@ -57,8 +57,10 @@ jobs:
           echo "$PS2DEV/ee/bin" >> "$GITHUB_PATH"
           echo "$PS2DEV/iop/bin" >> "$GITHUB_PATH"
           echo "$PS2DEV/dvp/bin" >> "$GITHUB_PATH"
+          export PATH="$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2DEV/dvp/bin:$PATH"
           echo "Toolchain instalada em $PS2DEV"
-          mips64r5900el-ps2-elf-gcc --version | head -1
+          echo "Compilador: $COMPILER"
+          "$COMPILER" --version | head -1
 
       - name: Build ELF
         shell: bash
