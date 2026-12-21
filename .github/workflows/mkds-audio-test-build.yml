@@ -1,0 +1,78 @@
+name: MKDS-PS2 audio test build
+
+on:
+  push:
+    branches:
+      - chatgpt/mkds-audio-zero-volume-test
+
+permissions:
+  contents: read
+
+jobs:
+  build-ps2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+
+      - name: Download and configure PS2DEV v2.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/ps2dev-ubuntu-latest.tar.gz"
+          EXTRACT="$RUNNER_TEMP/ps2dev-toolchain"
+          curl --fail --location --retry 5 --retry-delay 3 \
+            "https://github.com/ps2dev/ps2dev/releases/download/v2.0.0/ps2dev-ubuntu-latest.tar.gz" \
+            --output "$ARCHIVE"
+          mkdir -p "$EXTRACT"
+          tar -xzf "$ARCHIVE" -C "$EXTRACT"
+          COMPILER="$(find "$EXTRACT" -type f -name 'mips64r5900el-ps2-elf-gcc' -print -quit)"
+          if [[ -z "$COMPILER" ]]; then
+            echo "Não encontrei mips64r5900el-ps2-elf-gcc no pacote."
+            find "$EXTRACT" -maxdepth 4 -type d | head -100
+            exit 1
+          fi
+          PS2DEV="$(dirname "$(dirname "$(dirname "$COMPILER")")")"
+          if [[ ! -d "$PS2DEV/ps2sdk" ]]; then
+            SDK_DIR="$(find "$EXTRACT" -type d -name ps2sdk -print -quit)"
+            if [[ -z "$SDK_DIR" ]]; then
+              echo "Não encontrei a pasta ps2sdk."
+              exit 1
+            fi
+            PS2DEV="$(dirname "$SDK_DIR")"
+          fi
+          test -f "$PS2DEV/ps2sdk/samples/Makefile.pref"
+          test -d "$PS2DEV/gsKit"
+          {
+            echo "PS2DEV=$PS2DEV"
+            echo "PS2SDK=$PS2DEV/ps2sdk"
+            echo "GSKIT=$PS2DEV/gsKit"
+          } >> "$GITHUB_ENV"
+          echo "$PS2DEV/bin" >> "$GITHUB_PATH"
+          echo "$PS2DEV/ee/bin" >> "$GITHUB_PATH"
+          echo "$PS2DEV/iop/bin" >> "$GITHUB_PATH"
+          echo "$PS2DEV/dvp/bin" >> "$GITHUB_PATH"
+          echo "Toolchain instalada em $PS2DEV"
+          mips64r5900el-ps2-elf-gcc --version | head -1
+
+      - name: Build ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./build.sh
+          ./build.sh
+
+      - name: Upload test ELF and runtime files
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MKDS-PS2-audio-test-${{ github.sha }}
+          path: |
+            mkds-ps2.elf
+            mkds-ps2-debug.elf
+            audsrv.irx
+            opl/APPS/MKDSPS2/MKDSPS2.ELF
+            opl/APPS/MKDSPS2/audsrv.irx
+          if-no-files-found: error
+          retention-days: 14
