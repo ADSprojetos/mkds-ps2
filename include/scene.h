@@ -1,6 +1,6 @@
 /* scene.h - loader/renderer dos binarios MK2M convertidos no PC.
  *
- * O conversor (tools/extrator/converter.py) gera, da ROM do usuario,
+ * O conversor (tools/extractor/converter.py) gera, da ROM do usuario,
  * um .mk2m por pista e um por kart/personagem: modelos, materiais,
  * batches (soup de triangulos agrupada por material) e texturas ja
  * paletizadas p/ o GS (PSMT8/PSMT4 + CLUT). Este modulo valida o
@@ -23,17 +23,22 @@
 typedef struct {
     Mesh mesh;                 /* vertices/indices/ranges convertidos */
     MeshVertex *verts;         /* malloc (soup, 16 B/vertice) */
-    u16 *indices;              /* malloc (ordenado por chunk espacial) */
-    MeshRange *ranges;         /* malloc (1 por batch) */
+    u16 *indices;              /* malloc (ordenado by chunk espacial) */
+    MeshRange *ranges;         /* malloc (1 by batch) */
     MeshChunk *chunks;         /* malloc (chunks espaciais p/ culling) */
-    /* fase 6 etapa A */
+    /* phase 6 stage A */
     s8 *normals;               /* 3 s8/vertice (iluminacao DS) */
-    u8 *vert_nodes;            /* no+1/vertice (0 = sem no) */
-    MeshRangeEx *range_ex;     /* material DS por range */
-    int *range_mat;            /* indice global do material por range */
-    int *range_tex_w, *range_tex_h; /* dimensoes da textura do material */
+    u8 *vert_nodes;            /* no+1/vertice (0 = without no) */
+    MeshRangeEx *range_ex;     /* material DS by range */
+    int *range_mat;            /* index global do material by range */
+    int *range_tex_w, *range_tex_h; /* dimensoes of the texture do material */
     u32 flags;                 /* bit0 skybox, bit1 translucido, bit2 MapObj local */
     char name[17];
+    /* Frente 10: modelo kart_tire_<S|M|L> (pneu redondo assado x4,
+     * no por roda em vert_nodes 1..4): centro de cada roda em
+     * coords locais p/ giro/esterco via node_mats. 0 = nao e pneu. */
+    float tire_center[4][3];
+    int tire_wheels;
 } SceneModel;
 
 /* Animacoes MK2M v2 (fase 6): deltas de no por frame (NSBCA assado) e
@@ -69,24 +74,24 @@ typedef struct {
                                   s16 apos 8 B de escalas (ver acima) */
     int format;                /* SCENE_ANIM_FMT_* */
     int owned;                 /* deltas e malloc nosso (senao e o buf) */
-    float scale_rot, scale_trans; /* formato s16 */
+    float scale_rot, scale_trans; /* format s16 */
 } SceneNodeAnim;
 typedef struct {
     char name[17];
     int frames, kind, entries;
-    int *mat_idx;              /* material global por entry */
-    u8 *data;                  /* por entry: frames*(2|24|16) bytes */
+    int *mat_idx;              /* material global by entry */
+    u8 *data;                  /* by entry: frames*(2|24|16) bytes */
 } SceneMatAnim;
 
 typedef struct {
     SceneModel models[SCENE_MAX_MODELS];
     int model_count;
-    GSTEXTURE *textures;       /* malloc, texture_count+1 (ultima = branca 8x8) */
-    u32 white_data[64];        /* textura branca p/ material sem textura */
+    GSTEXTURE *textures;       /* malloc, texture_count+1 (last = white 8x8) */
+    u32 white_data[64];        /* texture white p/ material without texture */
     int texture_count;
     u32 total_tris;
-    u32 vram_bytes;            /* texturas+CLUTs alocadas na VRAM */
-    float bounds_min[3], bounds_max[3]; /* uniao dos modelos (sem skybox) */
+    u32 vram_bytes;            /* textures+CLUTs alocadas in the VRAM */
+    float bounds_min[3], bounds_max[3]; /* uniao of the models (without skybox) */
     SceneNodeAnim node_anims[SCENE_MAX_ANIMS];
     int node_anim_count;
     SceneMatAnim mat_anims[SCENE_MAX_ANIMS];
@@ -125,14 +130,43 @@ void scene_draw_node_anim(Scene *sc, GSGLOBAL *gs, int model_idx,
 void scene_draw_kart_ex(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
                         const MeshCamera *cam, MeshStats *stats, float dist,
                         int skip_driver);
+/* Frente 10: idem + pneu redondo girando (spin rad, eixo X local) e
+ * esterçando nas rodas da frente (steer rad, + = esquerda, eixo Y;
+ * teto do original 0xce4/65536 volta = 0,316 rad). Pneu longe
+ * (dist > 110, mesmo corte do piloto E_*) nao desenha: e' o LOD do
+ * original (bot longe sem roda) e compensa os tris a mais do pneu
+ * redondo (128) contra a caixa antiga (24-80). Asset antigo sem
+ * modelo kart_tire_* desenha igual ao ex. */
+void scene_draw_kart_ex2(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
+                         const MeshCamera *cam, MeshStats *stats, float dist,
+                         int skip_driver, float tire_spin, float tire_steer);
+/* Frente 10: cores de material do kart/piloto. O NSBMD traz
+ * diffuse branco/ambient 0/emission 0, mas o original sobrescreve
+ * TODOS os materiais (SetKartModelMaterialColors, karts.c):
+ * corrida = kartcrsmat.bin por COURSE_ID (diff/amb/spec/emi;
+ * ambient 7/31 + emission 8/31 = piso de ~48% nas laterais --
+ * sem isso a lateral do kart/piloto sai preta, so' a luz 0 de
+ * cima), menu = diff branco, amb 0x14a5, emi 0x2108. Aplicar na
+ * cena do kart e na do piloto P_* apos o scene_load. */
+void scene_set_kart_course_colors(Scene *sc, int course_id);
+void scene_set_kart_menu_colors(Scene *sc);
+/* Filtro das texturas da cena. Frente 10 pos LINEAR em kart/
+ * piloto/preview; frente 28 reverte p/ NEAREST: a textura de
+ * kart/piloto/item agora e upscale-limpo 2x (upscale.py,
+ * zero cores novas, diagonal em meio texel) e bilinear so
+ * borrava a borda e inventava cor intermediaria. NEAREST sobre
+ * upscale-limpo = limpo/vetorizado no tamanho de tela do PS2.
+ * So' troca o campo Filter (TEX1 por desenho), sem re-upload:
+ * chamar apos scene_upload_textures, e de novo apos re-upload. */
+void scene_set_texture_filter(Scene *sc, int linear);
 
 /* Valida e converte o MK2M em buf (size bytes). Nao sobe textura ainda.
  * Retorna 0 ok, <0 erro (arquivo invalido/sem memoria). */
 int scene_load(Scene *sc, const void *buf, u32 size);
-/* Libera mallocs da cena (VRAM: gsKit_vram_clear + re-upload fonte). */
+/* Frees mallocs of the scene (VRAM: gsKit_vram_clear + re-upload font). */
 void scene_free(Scene *sc);
 
-/* Sobe todas as texturas p/ a VRAM (PSMT8/PSMT4, NEAREST). Chamar uma
+/* Sobe todas as texturas p/ a VRAM (PSMT8/PSMT4/CT32/CT16, NEAREST). Chamar uma
  * vez, depois do gsKit_init_screen. Retorna bytes de VRAM, ou
  * -(n. de texturas que nao couberam) na fase 15D: essas viram a
  * textura branca em vez de Vram=0 (framebuffer = visual bugado). */
@@ -211,37 +245,37 @@ void scene_draw_mapobj_exact(Scene *sc, GSGLOBAL *gs,
  * InitMkdEfBurnerObjects): quem chama pode filtrar essas. */
 enum {
     SCENE_MAPOBJ_FIXED = 0,    /* rot_deg do OBJI */
-    SCENE_MAPOBJ_BILLBOARD,    /* plano encarando a camera (Y) */
+    SCENE_MAPOBJ_BILLBOARD,    /* plane encarando a camera (Y) */
     SCENE_MAPOBJ_ROTARY,       /* yaw procedural (settings) */
-    SCENE_MAPOBJ_PENDULUM,     /* balanco em Z (settings) */
-    SCENE_MAPOBJ_BRIDGE,       /* balanco em X + frame NSBCA */
-    SCENE_MAPOBJ_DRAM,         /* giro em X (settings, sem sorteio) */
+    SCENE_MAPOBJ_PENDULUM,     /* balanco in Z (settings) */
+    SCENE_MAPOBJ_BRIDGE,       /* balanco in X + frame NSBCA */
+    SCENE_MAPOBJ_DRAM,         /* giro in X (settings, without sorteio) */
     SCENE_MAPOBJ_RAINSTAR,     /* yaw += 0x111/frame (u16 DS) */
-    SCENE_MAPOBJ_FLIPPER,      /* angulo de repouso +-45 (settings[0]) */
+    SCENE_MAPOBJ_FLIPPER,      /* angle of repouso +-45 (settings[0]) */
     SCENE_MAPOBJ_WATER,        /* planos A/C + altura/circulo (kind) */
-    SCENE_MAPOBJ_STATE         /* fase 17: pos/rot/scale finais do
-                                  estado (race.mapobj/pools) */
+    SCENE_MAPOBJ_STATE         /* phase 17: pos/rot/scale finais do
+                                  state (race.mapobj/pools) */
 };
 typedef struct {
     int kind;                  /* kind OBJI (gMapObjectKindRows) */
-    const char *model;         /* modelo NSBMD exato no bundle */
-    const char *model2;        /* 2o modelo (agua C) ou NULL */
+    const char *model;         /* model NSBMD exact no bundle */
+    const char *model2;        /* 2o model (water C) or NULL */
     int mode;                  /* SCENE_MAPOBJ_* */
-    float draw_dist;           /* culling por distancia (unid. modelo) */
-    const char *model3;        /* fase 17: 3a parte (part=2) ou NULL */
-    int billboard;             /* fase 17: quad encarando a camera */
+    float draw_dist;           /* culling by distance (unid. model) */
+    const char *model3;        /* phase 17: 3a parte (part=2) or NULL */
+    int billboard;             /* phase 17: quad encarando a camera */
 } SceneMapObjKind;
 typedef struct {
-    float pos[3];              /* OBJI pos (unid. modelo) */
-    float scale[3];            /* OBJI escala XYZ */
-    float rot_deg[3];          /* OBJI rotacao X/Y/Z em graus */
+    float pos[3];              /* OBJI pos (unid. model) */
+    float scale[3];            /* OBJI scale XYZ */
+    float rot_deg[3];          /* OBJI rotacao X/Y/Z in degrees */
     s16 settings[8];           /* OBJI settings (OBJIX) */
-    int group_index;           /* OBJI groupIndex (-1 = sem grupo) */
-    int part;                  /* fase 17 STATE: 0=model 1=model2
+    int group_index;           /* OBJI groupIndex (-1 = without group) */
+    int part;                  /* phase 17 STATE: 0=model 1=model2
                                   2=model3 */
-    int alpha;                 /* fase 17 STATE: 0..31, 31=opaco;
-                                  -1 = nao mexer */
-    int billboard;             /* fase 17 STATE: forca billboard Y */
+    int alpha;                 /* phase 17 STATE: 0..31, 31=opaque;
+                                  -1 = not mexer */
+    int billboard;             /* phase 17 STATE: force billboard Y */
 } SceneMapObjInstance;
 extern const SceneMapObjKind scene_mapobj_anim_kinds[];
 extern const int scene_mapobj_anim_kind_count;
@@ -262,7 +296,7 @@ void scene_draw_mapobj_kind(Scene *sc, GSGLOBAL *gs,
 float scene_mapobj_rotary_angle_deg(const s16 settings[8], int frame);
 float scene_mapobj_pendulum_angle_deg(const s16 settings[8], int frame);
 float scene_mapobj_bridge_angle_deg(const s16 settings[8], int frame);
-/* Um modelo pelo indice (caixa de item box/question, fase 15F). */
+/* A model by the index (box of item box/question, phase 15F). */
 void scene_draw_model(Scene *sc, GSGLOBAL *gs, int model_idx,
                       const MeshMat34 *model, const MeshCamera *cam,
                       MeshStats *stats);
@@ -329,7 +363,7 @@ void scene_draw_preview(Scene *sc, GSGLOBAL *gs, float yaw,
  * entra: o limite values[1] ja governa a velocidade na curva). */
 #define SCENE_AWARD_POINTS 120
 typedef struct {
-    float pos[SCENE_AWARD_POINTS][3]; /* unidades de modelo */
+    float pos[SCENE_AWARD_POINTS][3]; /* units of model */
     float radius[SCENE_AWARD_POINTS];
     s16 values[SCENE_AWARD_POINTS][4]; /* EPOI values[0..3] */
     int count;
@@ -337,26 +371,26 @@ typedef struct {
 typedef struct {
     float pos[3];       /* XZ simulado; Y interpolado do EPOI */
     float yaw;          /* rad desenhado (move_yaw + turn_angle) */
-    float move_yaw;     /* rad da direcao do movimento (IA) */
-    float speed;        /* unid. de modelo/frame */
-    float dist;         /* distancia acumulada */
-    float turn_deg;     /* erro de heading (recalc. a cada 8f) */
+    float move_yaw;     /* rad of the direction do movement (IA) */
+    float speed;        /* unid. of modelo/frame */
+    float dist;         /* distance acumulada */
+    float turn_deg;     /* error of heading (recalc. a each 8f) */
     float turn_angle;   /* mTurnAngle do drift (rad, +-1,054) */
-    float hop_y;        /* altura do pulinho do drift (modelo) */
-    float hop_vy;       /* velocidade vertical do pulinho */
+    float hop_y;        /* height do pulinho do drift (model) */
+    float hop_vy;       /* speed vertical do pulinho */
     int link, prev_link;
-    int rank;           /* 0,1,2 = 1o,2o,3o (indice do kart) */
-    int anim;           /* indice de animacao do piloto (0/2/3/1) */
-    int drift_dir;      /* 0 sem drift, +1 esquerda, -1 direita */
-    int drift_frames;   /* frames desde o inicio do drift */
-    int hopping;        /* pulinho do drift em andamento */
+    int rank;           /* 0,1,2 = 1o,2o,3o (index do kart) */
+    int anim;           /* index of animacao do driver (0/2/3/1) */
+    int drift_dir;      /* 0 without drift, +1 left, -1 right */
+    int drift_frames;   /* frames since o start do drift */
+    int hopping;        /* pulinho do drift in andamento */
 } SceneAwardKart;
 /* pos3/radius/values4: arrays do chamador (EPOI do c00.mk2r).
  * Retorna 0 ok, <0 se count != 120 (asset nao e o Award). */
 int scene_award_path_init(SceneAwardPath *path, const float *pos3,
                           const float *radius, const s16 *values4,
                           int count);
-/* Proximo EPOI no grafo EPAT do Award p/ o kart de rank dado. */
+/* Next EPOI no grafo EPAT do Award p/ o kart of rank dado. */
 int scene_award_next_link(int link, int rank);
 /* Posicao inicial original gKartAwardStartPositions[rank]
  * (course_models.c), yaw do KTPS (90 graus -> -pi/2 em race.h),

@@ -27,7 +27,7 @@ int f6_thunder_shrink_frames(int rank)
     return t[rank - 1];
 }
 
-/* ---- IA: parametros ---- */
+/* ---- IA: parameters ---- */
 int f6_ai_param_index(int course_id, int engine, int is_gp, int difficulty)
 {
     if (course_id < 1 || course_id > 40) return -1;
@@ -65,7 +65,9 @@ s32 f6_ai_speed_limit(const F6AiParam *par, s32 base_limit, s32 current,
     if (single_cpu) add /= 2;
     ceiling = base_limit + add;
     if (ceiling > 0xa000) ceiling = 0xa000;
-    limit = current > 0 ? current : ceiling;
+    /* frente 24: original comeca em mBaseSpeedLimit e sobe
+     * x0x10cd a cada 8f ate o teto, nao ja no teto. */
+    limit = current > 0 ? current : base_limit;
     /* gap permitido escalado pela linha da pista (mGapTableScale
      * ja vem dividido por 0x3000 no carregamento original; o
      * conversor grava o valor efetivo, ver converter.py). */
@@ -78,20 +80,20 @@ s32 f6_ai_speed_limit(const F6AiParam *par, s32 base_limit, s32 current,
         allowed = fx_mul(f6_ai_gap_limit(kart_count, rank),
                          par->gap_table_scale);
         if (rank < expected) {
-        /* melhor que o esperado p/ o indice: freia x0,90 */
+        /* best that o esperado p/ o index: freia x0,90 */
         limit = fx_mul(limit, 0xe66);
         reduced = 1;
     } else if (gap_progress > allowed) {
-        /* adiantado demais em progresso: x0,97 */
+        /* adiantado other in progress: x0,97 */
         limit = fx_mul(limit, 0xf85);
         reduced = 1;
     } else if (gap_progress < -allowed) {
-        /* atrasado: catch-up soma gap*0x3000 antes do teto */
+        /* atrasado: catch-up sum gap*0x3000 before do cap */
         s32 behind = -gap_progress - allowed;
         limit = ceiling + fx_mul(behind, 0x3000);
         if (limit > 0xa000) limit = 0xa000;
     } else if (gap_progress > 0 && rank > 1) {
-        /* perto demais do da frente: x0,98 */
+        /* near other do of the front: x0,98 */
         limit = fx_mul(limit, 0xfae);
         reduced = 1;
     }
@@ -105,6 +107,19 @@ s32 f6_ai_speed_limit(const F6AiParam *par, s32 base_limit, s32 current,
     if (limit > 0xa000) limit = 0xa000;
     if (inked) limit = fx_mul(limit, 0xb33); /* blooper x0,70 */
     return limit;
+}
+
+/* AdvanceRaceKartAiSpeedLimit (point_link_cursor.c:1043-1059):
+ * turnExcess = (deg - 0x5000) * 0x5b, teto 0x1000 (50 graus);
+ * limite = (0x1000 - turnExcess * 0x668) * 0xa000. */
+s32 f6_ai_turn_speed_limit(s32 turn_angle_deg_fx12)
+{
+    s32 excess, ratio;
+    if (turn_angle_deg_fx12 <= 0x5000) return 0xa000;
+    excess = fx_mul(turn_angle_deg_fx12 - 0x5000, 0x5b);
+    if (excess > 0x1000) excess = 0x1000;
+    ratio = 0x1000 - fx_mul(excess, 0x668);
+    return fx_mul(ratio, 0xa000);
 }
 
 void f6_ai_assign_table_indices(const int is_cpu[8], const int is_listed[8],
@@ -128,7 +143,7 @@ void f6_ai_assign_table_indices(const int is_cpu[8], const int is_listed[8],
                 best_cpu = i;
         if (best_cpu >= 0 && difficulty != F6_AI_EASY &&
             gp_points[human] - gp_points[best_cpu] >= 4) {
-            out[listed[1]] = 1;             /* 2o listed tambem 1 */
+            out[listed[1]] = 1;             /* 2o listed also 1 */
             used[2] = 0;
         } else if (best_cpu >= 0 &&
                    gp_points[best_cpu] - gp_points[human] >= 5) {
@@ -138,13 +153,13 @@ void f6_ai_assign_table_indices(const int is_cpu[8], const int is_listed[8],
             out[lo] = 1; out[hi] = 2;
         }
     }
-    /* humano/ghost: indices altos em ordem reversa */
+    /* humano/ghost: indices altos in order reversa */
     if (human >= 0 && human < 8 && !is_cpu[human]) {
         int idx = n;
         while (idx > 1 && used[idx]) idx--;
         out[human] = idx; used[idx] = 1;
     }
-    /* demais CPUs: restantes embaralhados */
+    /* other CPUs: remaining embaralhados */
     for (i = 0; i < 8; i++) {
         int free_idx[8], nf = 0, j;
         if (!is_cpu[i] || out[i]) continue;
@@ -182,7 +197,7 @@ int f6_ai_drift_from_epoi(int epoi_value, int *dir_out, int *charge_roll)
     case 2: if (dir_out) *dir_out = 1;  return 1;
     case 3: if (dir_out) *dir_out = -1; if (charge_roll) *charge_roll = 1; return 1;
     case 4: if (dir_out) *dir_out = -1; return 1;
-    case 5: return -1;                      /* liberar */
+    case 5: return -1;                      /* free */
     default: return 0;
     }
 }
@@ -225,7 +240,7 @@ s32 f6_ai_side_offset_step(s32 ratio, s32 rand_fx,
 {
     if (drifting) return 0;
     if (race_frame < F6_AI_SIDE_OFFSET_START_FRAME) return ratio;
-    ratio += fx_mul(rand_fx, 0x267);                   /* passo 0,15 */
+    ratio += fx_mul(rand_fx, 0x267);                   /* step 0,15 */
     if (ratio > 0xb36) ratio = 0xb36;                  /* clamp 0,70 */
     if (ratio < -0xb36) ratio = -0xb36;
     return ratio;
@@ -265,11 +280,17 @@ void f6_ai_recovery_init(F6Recovery *r)
 int f6_ai_recovery_step(F6Recovery *r, int contact, int moving, int is_battle)
 {
     static const int limit[5] = {20, 120, 180, 180, 0};
-    if (moving && !contact) { f6_ai_recovery_init(r); return r->stage; }
+    (void)moving; /* front 24: original not zera by andar */
     if (contact) r->contact_timer = 10;
     else if (r->contact_timer > 0) r->contact_timer--;
-    if (r->contact_timer <= 0 && r->stage == F6_REC_NONE)
+    /* AdvanceKartAiContactStages: sem contato por 10f o estagio
+     * volta a NONE (antes so o reset por "moving" do race.c
+     * mascarava o estagio avancando sozinho apos o contato). */
+    if (r->contact_timer <= 0) {
+        r->stage = F6_REC_NONE;
+        r->stage_frames = 0;
         return r->stage;
+    }
     r->stage_frames++;
     if (r->stage < F6_REC_RESPAWN &&
         r->stage_frames >= limit[r->stage]) {
@@ -295,13 +316,31 @@ int f6_ai_item_class(int item_id)
 }
 int f6_ai_item_hold_frames(int item_id, int difficulty, u32 *rng)
 {
-    int cls = f6_ai_item_class(item_id);
     int base = 0, span;
-    if (cls == F6_ITEM_THROWABLE) span = 52;       /* 0x34 */
-    else if (cls == F6_ITEM_MUSHROOM) { base = 5; span = 10; }
-    else span = 10;                                /* 0xa */
-    if (difficulty == F6_AI_EASY) base += 15;      /* 0xf */
-    return base + (rng ? (int)(rng_next(rng) % (u32)span) : 0);
+    /* Tabelas gRace{Easy,Normal,Hard}HeldItemEntries
+     * (character_animation.c:53-106), base/span exatos por item:
+     * arremessavel 0/0x34; cogumelo 0/0xa, x3 5/0xa, dourado
+     * 0/0xa, estrela 0/0xa (sem +0xf no Easy); demais +0xf no
+     * Easy. O timer original so decrementa no turno do kart
+     * (AdvanceItemBitRequests: kartIndex == frame % 8), ou
+     * seja 1 tick = 8 frames: retorna frames de corrida. */
+    switch (item_id) {
+    case 0: case 1: case 2: case 3: case 6:   /* casco/banana/fake/bomba */
+        span = 52;
+        if (difficulty == F6_AI_EASY) base = 15;
+        break;
+    case 4: case 12: case 13:                 /* cogumelo/estrela/dourado */
+        span = 10;
+        break;
+    case 5:                                   /* mushroom x3 */
+        base = 5; span = 10;
+        break;
+    default:                                  /* triplos/efeitos */
+        span = 10;
+        if (difficulty == F6_AI_EASY) base = 15;
+        break;
+    }
+    return (base + (rng ? (int)(rng_next(rng) % (u32)span) : 0)) * 8;
 }
 int f6_ai_item_direction(int item_id, int rank, int kart_count,
                          int difficulty, int target_dir)
@@ -310,7 +349,7 @@ int f6_ai_item_direction(int item_id, int rank, int kart_count,
         return target_dir > 0 ? 1 : -1;
     if (rank <= 1) return -1;
     if (rank >= kart_count) return 1;
-    /* meio: cascos p/ frente; banana/fake/bob-omb p/ tras */
+    /* middle: cascos p/ front; banana/fake/bob-omb p/ back */
     if (item_id == 2 || item_id == 3 || item_id == 6 ||
         item_id == 10) return -1;
     return 1;
@@ -332,12 +371,12 @@ int f6_ai_hard_target(int self, const int rank[8], const s32 dist2[8],
     return -1;
 }
 
-/* ---- nota GP ---- */
+/* ---- note GP ---- */
 int f6_gp_race_score(const F6GpRaceScoreInput *in)
 {
     s64 score;
     if (!in || in->rank_time_frames <= 0) return 0;
-    /* tempo restante: round(1000*(rank-elapsed)/rank) */
+    /* time remaining: round(1000*(rank-elapsed)/rank) */
     score = (s64)1000 * (in->rank_time_frames - in->elapsed_frames);
     score = (score + (score >= 0 ? in->rank_time_frames / 2
                                  : -in->rank_time_frames / 2)) /
@@ -428,22 +467,86 @@ int f6_staff_roll_kind(const u8 gold[4][8], const u8 trophy[4][8],
 }
 
 /* ---- VS ---- */
+/* rankpoint.rpt lido da ROM europeia (MainRace.carc) na frente
+ * 12: linhas do arquivo[1..19] = GP, VS 8..2, equipes deseq.
+ * 8..2, equipes equil. 8..4. A tabela anterior desta funcao
+ * (2 karts 10/6, 5 karts 10/8/5/3/1...) nao era a da ROM nem a
+ * da Mario Wiki - corrigida. Mesma tabela em modes.c. */
+static const u8 f6_rankpoint_rows[20][8] = {
+    {10, 8, 6, 4, 3, 2, 1, 0},   /* GP */
+    {10, 8, 6, 4, 3, 2, 1, 0},   /* VS 8 */
+    {10, 8, 6, 4, 2, 1, 0, 0},   /* VS 7 */
+    {10, 8, 6, 3, 1, 0, 0, 0},   /* VS 6 */
+    {10, 8, 5, 2, 0, 0, 0, 0},   /* VS 5 */
+    {10, 7, 4, 1, 0, 0, 0, 0},   /* VS 4 */
+    {10, 7, 4, 0, 0, 0, 0, 0},   /* VS 3 */
+    {10, 5, 0, 0, 0, 0, 0, 0},   /* VS 2 */
+    {15, 7, 2, 2, 1, 1, 0, 0},   /* teams deseq. 8 */
+    {15, 7, 3, 1, 1, 0, 0, 0},   /* teams deseq. 7 */
+    {15, 6, 2, 1, 1, 0, 0, 0},   /* teams deseq. 6 */
+    {15, 6, 2, 1, 0, 0, 0, 0},   /* teams deseq. 5 */
+    {15, 6, 2, 0, 0, 0, 0, 0},   /* teams deseq. 4 */
+    {15, 6, 1, 0, 0, 0, 0, 0},   /* teams deseq. 3 */
+    {15, 5, 0, 0, 0, 0, 0, 0},   /* teams deseq. 2 */
+    {15, 12, 9, 6, 4, 2, 1, 0},  /* teams equil. 8 (4x4) */
+    {15, 12, 9, 6, 3, 1, 0, 0},  /* teams equil. 7 */
+    {15, 11, 8, 5, 3, 1, 0, 0},  /* teams equil. 6 */
+    {15, 11, 8, 3, 1, 0, 0, 0},  /* teams equil. 5 */
+    {15, 10, 6, 1, 0, 0, 0, 0}   /* teams equil. 4 (2x2) */
+};
 int f6_rank_points(int kart_count, int position)
 {
-    static const int t[9][8] = {
-        {0,0,0,0,0,0,0,0},
-        {10,0,0,0,0,0,0,0},
-        {10,6,0,0,0,0,0,0},
-        {10,6,3,0,0,0,0,0},
-        {10,7,4,1,0,0,0,0},
-        {10,8,5,3,1,0,0,0},
-        {10,8,6,4,2,0,0,0},
-        {10,8,6,4,3,1,0,0},
-        {10,8,6,4,3,2,1,0}
-    };
     if (kart_count < 1 || kart_count > 8) return 0;
     if (position < 1 || position > kart_count) return 0;
-    return t[kart_count][position - 1];
+    if (kart_count == 1) return 10;
+    return f6_rankpoint_rows[1 + (8 - kart_count)][position - 1];
+}
+int f6_rank_points_teams(int kart_count, int position,
+                         int team0_count, int team1_count)
+{
+    int balanced;
+    if (kart_count < 2 || kart_count > 8) return 0;
+    if (position < 1 || position > kart_count) return 0;
+    balanced = kart_count > 3 && team0_count > 1 && team1_count > 1;
+    if (balanced)
+        return f6_rankpoint_rows[15 + (8 - kart_count)][position - 1];
+    return f6_rankpoint_rows[8 + (8 - kart_count)][position - 1];
+}
+/* Chave original de classificacao (race_end.c SetKartCupRanks):
+ * total*16 + humano*8 + (8 - posicao na ultima corrida). */
+static int f6_standings_key(const F6VsState *vs, int kart)
+{
+    int total = vs->rules.rule == F6_VS_RULE_WIN ? vs->wins[kart]
+                                                 : vs->points[kart];
+    int pos = vs->last_position[kart];
+    if (pos < 1 || pos > 8) pos = 9;
+    return total * 16 + (kart == 0 ? 8 : 0) + (8 - pos);
+}
+int f6_vs_standings(const F6VsState *vs, int order[8])
+{
+    int active, i, j;
+    if (!vs || !order) return 0;
+    active = f6_vs_bot_count(vs) + 1;
+    for (i = 0; i < 8; i++) order[i] = i;
+    for (i = 1; i < 8; i++) {
+        int k = order[i];
+        for (j = i - 1; j >= 0; j--) {
+            int o = order[j], before;
+            if ((k < active) != (o < active))
+                before = k < active;
+            else if (k >= active)
+                before = k < o;
+            else {
+                int kk = f6_standings_key(vs, k);
+                int ko = f6_standings_key(vs, o);
+                before = kk > ko || (kk == ko && k < o);
+            }
+            if (!before) break;
+            order[j + 1] = o;
+        }
+        order[j + 1] = k;
+    }
+    return active;
 }
 int f6_vs_rules_valid(const F6VsRules *r)
 {
@@ -473,11 +576,14 @@ int f6_vs_init(F6VsState *vs, const F6VsRules *rules, u32 rng_seed)
     vs->winner = -1;
     vs->current_track = rules->start_track;
     /* equipes 4x4: jogador na equipe escolhida (CHOOSE) ou 0,
-     * bots alternam p/ balancear */
+     * bots em pares alternados (0,0,1,1,0,0,1,1) p/ fechar
+     * 4x4 - a alternancia simples anterior dava 5x3, o que
+     * tambem distorcia o total de pontos da equipe. */
     vs->team[0] = rules->teams == F6_VS_TEAMS_CHOOSE
                   ? rules->player_team : 0;
     for (i = 1; i < 8; i++)
-        vs->team[i] = (i & 1) ? vs->team[0] : (vs->team[0] ^ 1);
+        vs->team[i] = ((i >> 1) & 1) ? (vs->team[0] ^ 1)
+                                     : vs->team[0];
     /* lista embaralhada de 33 posicoes (32 pistas + repeticao da
      * inicial, como o original) com Fisher-Yates do rng proprio;
      * o shuffle exato do DS usa o RNG do jogo (divergencia doc). */
@@ -512,18 +618,31 @@ int f6_vs_record_race(F6VsState *vs, const int finish_order[8])
         seen[finish_order[i]] = 1;
     }
     active = f6_vs_bot_count(vs) + 1;
-    for (pos = 1; pos <= 8; pos++) {
-        int k = finish_order[pos - 1];
-        if (k >= active) continue;
-        vs->points[k] += f6_rank_points(active, pos);
-        vs->team_points[vs->team[k]] += f6_rank_points(active, pos);
-        if (pos == 1) {
-            vs->wins[k]++;
-            vs->team_wins[vs->team[k]]++;
+    {
+        int team_count[2] = {0, 0};
+        for (i = 0; i < active; i++) team_count[vs->team[i] & 1]++;
+        for (pos = 1; pos <= 8; pos++) {
+            int k = finish_order[pos - 1], pts;
+            if (k >= active) continue;
+            /* Equipes usam as linhas proprias do rankpoint.rpt
+             * (equil. 4x4 vale 15/12/9/6/4/2/1/0, nao a do GP). */
+            pts = vs->rules.teams != F6_VS_TEAMS_OFF
+                      ? f6_rank_points_teams(active, pos,
+                                             team_count[0],
+                                             team_count[1])
+                      : f6_rank_points(active, pos);
+            vs->last_position[k] = pos;
+            vs->last_points[k] = pts;
+            vs->points[k] += pts;
+            vs->team_points[vs->team[k]] += pts;
+            if (pos == 1) {
+                vs->wins[k]++;
+                vs->team_wins[vs->team[k]]++;
+            }
         }
     }
     vs->race_index++;
-    /* fim de serie */
+    /* end of series */
     if (vs->rules.rule == F6_VS_RULE_WIN) {
         if (vs->rules.teams != F6_VS_TEAMS_OFF) {
             for (i = 0; i < 2; i++)
@@ -531,26 +650,29 @@ int f6_vs_record_race(F6VsState *vs, const int finish_order[8])
                     vs->done = 1; vs->winner = i;
                 }
         } else {
-            for (i = 0; i < active; i++)
-                if (vs->wins[i] >= vs->rules.rule_count) {
-                    vs->done = 1; vs->winner = i;
-                }
+            /* Lider pela chave original entre quem atingiu a
+             * contagem (jogador antes de CPU no empate). */
+            int order[8];
+            f6_vs_standings(vs, order);
+            if (vs->wins[order[0]] >= vs->rules.rule_count) {
+                vs->done = 1; vs->winner = order[0];
+            }
         }
     } else if (vs->rules.rule == F6_VS_RULE_RACE &&
                vs->race_index >= vs->rules.rule_count) {
         vs->done = 1;
         if (vs->rules.teams != F6_VS_TEAMS_OFF) {
-            vs->winner = vs->team_points[1] > vs->team_points[0] ? 1 : 0;
-            if (vs->team_points[0] == vs->team_points[1])
-                vs->winner = vs->team_wins[1] > vs->team_wins[0] ? 1 : 0;
+            if (vs->team_points[0] != vs->team_points[1])
+                vs->winner =
+                    vs->team_points[1] > vs->team_points[0] ? 1 : 0;
+            else
+                /* Empate de equipes: vence a equipe do vencedor
+                 * da ultima corrida (SetCupWinningTeamFromRecords). */
+                vs->winner = vs->team[finish_order[0]];
         } else {
-            int best = 0;
-            for (i = 1; i < active; i++)
-                if (vs->points[i] > vs->points[best] ||
-                    (vs->points[i] == vs->points[best] &&
-                     vs->wins[i] > vs->wins[best]))
-                    best = i;
-            vs->winner = best;
+            int order[8];
+            f6_vs_standings(vs, order);
+            vs->winner = order[0];
         }
     }
     if (vs->done) return 0;
@@ -560,11 +682,11 @@ int f6_vs_record_race(F6VsState *vs, const int finish_order[8])
         vs->shuffled_pos = (vs->shuffled_pos + 1) % 33;
         vs->current_track = vs->shuffled[vs->shuffled_pos];
     }
-    /* SINGLE: mantem a pista */
+    /* SINGLE: mantem a track */
     return 0;
 }
 
-/* ---- missoes ---- */
+/* ---- missions ---- */
 int f6_mission_score(const F6MissionScoreInput *in)
 {
     s64 score;
@@ -713,7 +835,7 @@ int f6_mission_world_touch(F6MissionWorld *w, const s32 pos[3], s32 radius)
         if (o->kind == F6_MOBJ_COIN) {
             o->taken = 1; w->coins_got++; ev |= F6_MEV_COIN;
         } else if (is_gate) {
-            /* portoes numerados: so o proximo na ordem conta */
+            /* portoes numerados: only o next in the order account */
             if (gate_seen - 1 == w->next_gate) {
                 o->taken = 1; w->gates_passed++; w->next_gate++;
                 ev |= F6_MEV_GATE;
@@ -796,15 +918,16 @@ static void dir_norm(s32 out[2], s64 dx, s64 dz)
 {
     s64 len = isqrt64(dx * dx + dz * dz);
     if (len == 0) { out[0] = 0; out[1] = 4096; return; }
-    out[0] = (s32)((dx << 12) / len);
-    out[1] = (s32)((dz << 12) / len);
+    /* *4096, not <<12: shift of negativo e' UB (UBSan phase 19) */
+    out[0] = (s32)((dx * 4096) / len);
+    out[1] = (s32)((dz * 4096) / len);
 }
 static s64 dist2_xz(const s32 a[3], const s32 b[3])
 {
     s64 dx = (s64)a[0] - b[0], dz = (s64)a[2] - b[2];
     return dx * dx + dz * dz;
 }
-/* raio mundo -> fx32 modelo */
+/* radius world -> fx32 model */
 static int within_world(const s32 a[3], const s32 b[3], int radius_world)
 {
     s64 r = (s64)radius_world * 256;
@@ -867,12 +990,12 @@ static void boss_steer(F6BossState *b, const s32 target[3], int angle)
              (s64)target[2] - b->pos[2]);
     dot = fx_mul(b->dir[0], want[0]) + fx_mul(b->dir[1], want[1]);
     boss_sincos(angle, &sn, &cs);
-    if (dot >= cs) {          /* diferenca <= passo: encaixa */
+    if (dot >= cs) {          /* difference <= step: encaixa */
         b->dir[0] = want[0];
         b->dir[1] = want[1];
         return;
     }
-    /* sin(alvo-dir) = sin alvo cos dir - cos alvo sin dir */
+    /* sin(alvo-dir) = sin target cos dir - cos target sin dir */
     cross = fx_mul(want[0], b->dir[1]) - fx_mul(want[1], b->dir[0]);
     boss_rotate(b->dir, cross >= 0 ? angle : -angle);
 }
@@ -895,7 +1018,7 @@ static void boss_move(F6BossState *b)
     b->pos[1] += b->vel[1];
     b->pos[2] += (s32)(((s64)b->dir[1] * b->speed) >> 12) + b->vel[2];
 }
-/* Gravidade do head do .prm (fx12 mundo) -> fx32 modelo. */
+/* Gravidade do head do .prm (fx12 world) -> fx32 modelo. */
 static s32 boss_gravity(int kind)
 {
     switch (kind) {
@@ -1020,7 +1143,7 @@ void f6_boss_init(F6BossState *b, int kind, const s32 pos[3],
     b->balloons = 3;
     b->mission_timer = 400; /* king_teresa mTimerStart */
     b->rng = 0x2545f491u ^ (u32)kind;
-    /* segmentos da hanachan atras da cabeca (distancias .prm) */
+    /* segments of the hanachan behind of the cabeca (distancias .prm) */
     {
         static const s32 seg_dist[4] = {55263, 84156, 77496, 81707};
         s32 prev[3];
@@ -1038,7 +1161,7 @@ void f6_boss_init(F6BossState *b, int kind, const s32 pos[3],
             prev[2] = b->seg_pos[i][2];
         }
     }
-    /* maos do iwante: espelhadas em x em volta do home
+    /* maos do iwante: espelhadas in x in lap do home
      * (mr50: -15360/+15360 fx32) */
     for (i = 0; i < 2; i++) {
         b->hand_pos[i][0] = b->home[0] + (i ? 15360 : -15360);
@@ -1075,7 +1198,7 @@ void f6_boss_set_mission_timer(F6BossState *b, int timer)
 {
     if (b) b->mission_timer = timer;
 }
-/* Alvo de path atual ou NULL; avanca quando dentro do raio. */
+/* Target of path current or NULL; advances when inside do raio. */
 static const F6BossPathPoint *boss_path_target(F6BossState *b,
                                                int radius_world,
                                                int *reached_value)
@@ -1362,7 +1485,7 @@ static int boss_kuriking_update(F6BossState *b, const s32 kart_pos[3])
         if (p) boss_steer(b, p->pos, 364);
         if (within_world(b->pos, kart_pos, 900) &&
             b->script_timer < 30) {
-            /* kartInRange: acelera p/ perto do kart */
+            /* kartInRange: accelerates p/ near do kart */
             boss_speed_to(b, 27443 >> 4, 4096 >> 4);
         } else {
             boss_speed_to(b, walk_speed[b->counter] >> 4, 2048 >> 4);
@@ -1377,7 +1500,7 @@ static int boss_kuriking_update(F6BossState *b, const s32 kart_pos[3])
             b->throw_count = reached;
             boss_set_script(b, F6_BSCRIPT_FACE_KART, F6_BOSS_CHASE);
         } else if (b->path_count <= 0 && b->script_timer >= 60) {
-            b->throw_count = 3; /* fallback sem path */
+            b->throw_count = 3; /* fallback without path */
             boss_set_script(b, F6_BSCRIPT_FACE_KART, F6_BOSS_CHASE);
         }
         break;
@@ -1427,7 +1550,7 @@ static int boss_hanachan_update(F6BossState *b, const s32 kart_pos[3],
     boss_speed_to(b, (s32)(((s64)(20480 >> 4) * percent) >> 12),
                   2048 >> 4);
     boss_move(b);
-    /* segmentos */
+    /* segments */
     {
         s32 prev[3], prev_dir[2];
         prev[0] = b->pos[0]; prev[1] = b->pos[1]; prev[2] = b->pos[2];
@@ -1505,7 +1628,7 @@ static int boss_iwante_update(F6BossState *b, const s32 kart_pos[3],
             s32 target[3];
             target[0] = kart_pos[0]; target[1] = hp[1];
             target[2] = kart_pos[2];
-            /* mao anda p/ o kart mantendo offset lateral */
+            /* hand moves p/ o kart mantendo offset lateral */
             dir_norm(b->hand_dir[h], (s64)target[0] - hp[0],
                      (s64)target[2] - hp[2]);
             hp[0] += (s32)(((s64)b->hand_dir[h][0] * (6553 >> 4)) >> 12);
@@ -1517,7 +1640,7 @@ static int boss_iwante_update(F6BossState *b, const s32 kart_pos[3],
             b->vel[1] = 26624 >> 4;
         }
         break;
-    case 1: /* turn/beforeMove 10f subindo */
+    case 1: /* turn/beforeMove 10f uploading */
         hp[1] += b->vel[1];
         if (++b->timer >= 10) { b->hand_phase = 2; b->timer = 0; }
         break;
@@ -1546,7 +1669,7 @@ static int boss_iwante_update(F6BossState *b, const s32 kart_pos[3],
             if (within_world(hp, kart_pos, 40)) ev |= F6_BEV_HIT_KART;
         }
         break;
-    case 4: /* land 120f (15 se repeats) */
+    case 4: /* land 120f (15 if repeats) */
         if (++b->timer >= (b->hits >= 2 ? 15 : 120)) {
             b->hand_phase = 5;
             b->timer = 0;
@@ -1613,7 +1736,7 @@ static int boss_teresa_update(F6BossState *b, const s32 kart_pos[3],
         boss_alpha_to(b, 0, 4096);
         b->speed = 0;
         if (b->mission_timer < 360 && b->coins_held == 0) {
-            /* aparece atras do kart (approachKartDistance) */
+            /* aparece behind do kart (approachKartDistance) */
             b->pos[0] = kart_pos[0] -
                 (s32)(((s64)(573440 >> 4) * b->dir[0]) >> 12);
             b->pos[2] = kart_pos[2] -
@@ -1636,7 +1759,7 @@ static int boss_teresa_update(F6BossState *b, const s32 kart_pos[3],
         break;
     case F6_BSCRIPT_CHASE:
         if (b->coins_held > 0) {
-            /* moveToGroupEntry por estagio (hits = estagio) */
+            /* moveToGroupEntry by estagio (hits = estagio) */
             static const s32 stage_speed[3] = {15155, 12288, 8192};
             int stage = b->hits < 2 ? b->hits : 2;
             boss_alpha_to(b, 31 * 4096, 819);
@@ -1660,7 +1783,7 @@ static int boss_teresa_update(F6BossState *b, const s32 kart_pos[3],
         break;
     case F6_BSCRIPT_FACE_KART:
         if (b->coins_held == 0) {
-            /* forward point + turn: rouba ao encostar */
+            /* forward point + turn: rouba to the encostar */
             boss_alpha_to(b, 31 * 4096, 126976);
             boss_steer(b, kart_pos, 3640);
             boss_speed_to(b, 25395 >> 4, 2048 >> 4);
@@ -1683,7 +1806,7 @@ static int boss_teresa_update(F6BossState *b, const s32 kart_pos[3],
     case F6_BSCRIPT_SHOW_COINS:
         boss_alpha_to(b, 12 * 4096, 8192);
         b->speed = 0;
-        /* afunda ate sinkMinOffsetY (163840) a 409/frame */
+        /* afunda until sinkMinOffsetY (163840) a 409/frame */
         if (b->pos[1] > b->ground_y + (163840 >> 4))
             b->pos[1] -= 409 >> 4;
         if (within_world(b->pos, kart_pos, 40) &&
@@ -1694,7 +1817,7 @@ static int boss_teresa_update(F6BossState *b, const s32 kart_pos[3],
             ev |= F6_BEV_RETURNED_COINS;
             boss_set_script(b, F6_BSCRIPT_HIDDEN, F6_BOSS_WAIT);
         } else if (b->script_timer >= 150) {
-            if (b->hits < 2) b->hits++; /* estagio seguinte */
+            if (b->hits < 2) b->hits++; /* estagio following */
             boss_set_script(b, F6_BSCRIPT_HIDDEN, F6_BOSS_WAIT);
         }
         break;
@@ -1775,7 +1898,7 @@ static int boss_donketu_update(F6BossState *b, const s32 kart_pos[3],
             b->pos[1] = b->ground_y;
             b->vel[0] = b->vel[1] = b->vel[2] = 0;
             if (!b->has_water && kart_boosted) {
-                /* fallback sem agua: pouso apos boost conta */
+                /* fallback without water: pouso after boost account */
                 b->hits++;
                 ev |= F6_BEV_HIT_COUNTED | F6_BEV_IN_WATER;
                 if (b->hits >= (ice ? 3 : 1)) {
@@ -1843,7 +1966,7 @@ static int boss_donketu_update(F6BossState *b, const s32 kart_pos[3],
         }
         break;
     case F6_BSCRIPT_CHASE:
-        /* chaseRun 60/30f reto, depois walk/chaseKart */
+        /* chaseRun 60/30f reto, after walk/chaseKart */
         boss_speed_to(b, (ice ? 22528 : 16384) >> 4, 4096 >> 4);
         boss_move(b);
         if (b->script_timer >= (ice ? 30 : 60)) {
@@ -1905,7 +2028,7 @@ int f6_boss_update(F6BossState *b, const s32 kart_pos[3],
         break;
     default: break;
     }
-    /* toque generico (empurra kart) fora dos scripts proprios */
+    /* toque generic (empurra kart) outside of the scripts proprios */
     if (b->kind != 501 && b->kind != 502 && b->kind != 509 &&
         b->kind != 507 && b->hit_cooldown == 0 &&
         within_world(b->pos, kart_pos, 26))
@@ -2068,7 +2191,7 @@ int f6_award_cam_load(F6AwardCam *c, const void *buf, u32 size)
     }
     return 0;
 }
-/* B-spline exata de ComputePosCurvePoint (pesos fx12). */
+/* B-spline exact of ComputePosCurvePoint (pesos fx12). */
 static s32 fx_mul_r(s32 a, s32 b)
 {
     return (s32)((((s64)a * b) + 2048) >> 12);
@@ -2090,7 +2213,7 @@ static void award_curve_point(const F6AwardCam *c,
         for (j = 0; j < 3; j++) out[j] = e->pos[j];
         return;
     }
-    if (count < 4) {           /* reta ponto0->ponto1 (original) */
+    if (count < 4) {           /* line ponto0->ponto1 (original) */
         s32 t = (s32)(local_frame * (u32)e->curve_per_frame);
         if (t > 4096) t = 4096;
         for (j = 0; j < 3; j++)
@@ -2102,7 +2225,7 @@ static void award_curve_point(const F6AwardCam *c,
     /* UpdatePosCurve: param += step/frame; ao passar de 1.0
      * avanca o segmento (janela de 4 pontos). */
     param = (s32)((local_frame + 1) * (u32)e->curve_per_frame);
-    seg = 3 + param / 4096;    /* entry index apos setup (3) */
+    seg = 3 + param / 4096;    /* entry index after setup (3) */
     param %= 4096;
     if (seg >= count) { seg = count; param = 4096; }
     for (j = 0; j < 4; j++) {
@@ -2133,7 +2256,7 @@ int f6_award_cam_at(const F6AwardCam *c, u32 frame,
     if (!c || !out || c->entry_count == 0) return -1;
     memset(out, 0, sizeof(*out));
     out->entry = -1;
-    /* cadeia da tela principal: chain_start 1, depois next */
+    /* cadeia of the screen main: chain_start 1, after next */
     for (i = 0; i < c->entry_count; i++)
         if (c->entries[i].chain_start == 1) { idx = i; break; }
     if (idx < 0) idx = 0;
@@ -2177,7 +2300,7 @@ int f6_award_cam_at(const F6AwardCam *c, u32 frame,
          * FROM_FIXED12(look_end.z)-1; look_at.y += look_start.y
          * (kind 5: aproximacao documentada - posicao fixa do
          * entry olhando o kart, sem a rotacao angulo/pitch). */
-        int followed = (e->look_end[2] >> 8) - 1; /* fx32 modelo: rank*256 */
+        int followed = (e->look_end[2] >> 8) - 1; /* fx32 model: rank*256 */
         if (followed < 0) followed = 0;
         if (followed > 2) followed = 2;
         out->followed = followed + 1;
@@ -2186,7 +2309,7 @@ int f6_award_cam_at(const F6AwardCam *c, u32 frame,
         if (e->kind == 5) {
             /* distancia do entry (look_start.z, mundo->modelo):
              * camera atras do kart na direcao do entry. */
-            s32 dist = e->look_start[2]; /* ja fx32 modelo */
+            s32 dist = e->look_start[2]; /* already fx32 model */
             s64 dx = (s64)e->pos[0] - out->look_at[0];
             s64 dz = (s64)e->pos[2] - out->look_at[2];
             s64 len = isqrt64(dx * dx + dz * dz);

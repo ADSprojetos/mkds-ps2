@@ -1,5 +1,5 @@
 /* audio.h - fase 3/3.1/3.2/3.3: musica/SFX da ROM do usuario via SPU2/audsrv.
- * audio.mk2a e' gerado pelo conversor (tools/extrator/audio_sdat.py)
+ * audio.mk2a e' gerado pelo conversor (tools/extractor/audio_sdat.py)
  * do sound_data.sdat da ROM dele: musica da pista estereo em loop +
  * SFX essenciais, tudo Sony ADPCM dentro dos 2 MB do SPU2.
  *
@@ -15,10 +15,10 @@
 #include <math.h>
 
 enum {
-    AUDIO_SEM_ARQUIVO = 0, /* audio.mk2a nao achado/invalido: mudo */
-    AUDIO_CARREGANDO  = 1, /* thread de audio subindo o audsrv */
+    AUDIO_SEM_ARQUIVO = 0, /* audio.mk2a not achado/invalido: mudo */
+    AUDIO_CARREGANDO  = 1, /* thread of audio uploading o audsrv */
     AUDIO_PRONTO      = 2, /* musica/SFX disponiveis */
-    AUDIO_FALHOU      = 3  /* erro ou timeout: roda mudo */
+    AUDIO_FALHOU      = 3  /* error or timeout: wheel mudo */
 };
 
 /* Dispara a inicializacao do audio em thread separada (nao bloqueia).
@@ -27,13 +27,18 @@ enum {
  * diagnostico mostrar se o LoadModuleBuffer foi liberado. */
 void audio_note_sbv(int lmb, int prefix);
 int audio_init_async(const void *mk2a, unsigned int size);
-/* Troca a musica/SFX p/ o MK2A de outra pista (thread, sem travar). */
+/* Switch a musica/SFX p/ o MK2A of other track (thread, without travar). */
 int audio_reload_async(const void *mk2a, unsigned int size);
-/* Estado atual (enum acima) p/ o menu mostrar diagnostico. */
+/* State current (enum above) p/ o menu show diagnostico. */
 int audio_status(void);
 /* Linha de diagnostico do audio (etapa + codigo de retorno) p/ o
  * menu/corrida mostrarem exatamente onde o audio parou. */
 const char *audio_diag_text(void);
+/* Correcao2: resumo ACUMULADO do init (rota, retornos de
+ * LIBSD/audsrv/init/adpcm, caminho que acertou, sbv) -- nao e'
+ * sobrescrito pela etapa seguinte, p/ uma foto do titulo
+ * fechar o diagnostico. "" antes do 1o init. */
+const char *audio_diag_summary(void);
 /* Chamar 1x por frame: aplica o timeout do carregamento. Se a
  * thread terminar depois do timeout, o estado vira AUDIO_PRONTO. */
 void audio_poll_frame(void);
@@ -41,7 +46,7 @@ int audio_ready(void);
 /* 1 = pronto mas sem musica (ausente/play falhou): menu deve
  * mostrar audio_diag_text() mesmo com audio_ready()=1. */
 int audio_music_bad(void);
-/* Musica: L/R em 2 vozes SPU2 com pan, loop intro->loop do original. */
+/* Music: L/R in 2 voices SPU2 with pan, loop intro->loop do original. */
 void audio_music_start(void);
 void audio_music_stop(void);
 /* Fase 16 frente A (volta final): o original para a SEQ da pista,
@@ -63,17 +68,30 @@ void audio_music_start_pitch(int pitch_pct);
  * musica tocava sempre a 85). Vale na hora se ja tocando e nos
  * proximos starts (menu/corrida/estrela). */
 void audio_set_music_volume_pct(int pct);
+/* Volume dos efeitos/vozes/motor 0..100 (save options[1] 0..10
+ * -> x10). Escala cada SFX na hora de enfileirar, sem RPC. */
+void audio_set_sfx_volume_pct(int pct);
 int audio_music_playing(void);
 /* SFX por nome: sfx_count, sfx_go, sfx_hop, sfx_drift_ready,
  * sfx_boost, sfx_collision, sfx_engine (loop, volume por velocidade),
  * sfx_item_* (fase 5, ver abaixo). */
 void audio_sfx(const char *name, int volume_pct);
 void audio_engine(int on, int volume_pct);
+/* Frente 22: motor com pitch por velocidade (original: pitch
+ * continuo por velocidade/RPM + rev na contagem, kart_sound.c).
+ * O audsrv so aceita pitch no start (audsrv_adpcm_t.pitch, o
+ * mesmo campo ja usado p/ musica a 117%); nao ha pitch ao vivo
+ * em voz tocando. Entao pitch_pct e' quantizado em buckets de
+ * 10% e a amostra em loop so re-dispara quando o bucket muda
+ * (na aceleracao sao ~8 re-disparos; entre eles so volume, pelo
+ * mesmo CMD_ENGINE coalescido de sempre). pitch_pct 100 =
+ * altura original da amostra. Sem amostra/motor: silencio. */
+void audio_engine_pitch(int on, int volume_pct, int pitch_pct);
 /* Fase 5: rota que subiu o audsrv (1=arquivo host:/cdrom0:/mass:,
  * 2=embutido, 3=libsd embutido, 0=nenhuma) p/ diagnostico. */
 int audio_route_used(void);
 /* Diagnostico p/ HUD da corrida: "" enquanto carrega; erro final
- * e "pronto mas sem musica" ficam visiveis; "ok rota N tocando
+ * e "ready but no music" ficam visiveis; "ok rota N tocando
  * (amostras/falhas)" aparece ~8 s na 1a largada p/ foto (fase 14).
  * O menu usa audio_diag_text() (tudo). */
 const char *audio_diag_for_race(void);
@@ -82,7 +100,7 @@ int audio_sample_present(const char *name);
  * 2=parou em triplo/especial. Nomes MK2A: sfx_item_roulette,
  * sfx_item_get, sfx_item_get_triple (SSAR 0x3e/0x3f/0x40 do
  * original; Waluigi Pinball usa 0x1c4/0x1c5/0x1c6).
- * PENDENTE no conversor (tools/extrator/audio_sdat.py, outra
+ * PENDENTE no conversor (tools/extractor/audio_sdat.py, outra
  * frente): acrescentar a SFX_IDS essas tres entradas e os SFX
  * de itens (sfx_item_shell/banana/mushroom/star/thunder/blooper/
  * boo/bobomb/fakebox/spiny/bullet) quando os ids SSAR forem
@@ -90,7 +108,7 @@ int audio_sample_present(const char *name);
  * aceita ate 24 amostras por MK2A. */
 void audio_sfx_item_roulette(int phase);
 
-/* ---- fase 6 etapa B: vozes + SFX de itens completos ---- */
+/* ---- phase 6 stage B: voices + SFX of items completos ---- */
 /* Fila de MK2A extras (audio/voiceNN.mk2a dos 8 corredores): sobem
  * p/ a SPU2 DEPOIS do MK2A da pista, sem reiniciar o alocador.
  * Buffer precisa viver ate o upload (o main mantem os buffers).
@@ -105,14 +123,18 @@ int audio_voice_set_for_menu_char(int menu_char);
 void audio_voice(int menu_char, int offset, int volume_pct);
 void audio_voice_set(int voice_set, int offset, int volume_pct);
 /* SFX em loop em canal dedicado (4 estrela, 5 blooper, 6 casco/
- * espinhoso, 7 orbita): on=1 comeca/retoma, on=0 silencia
- * (audsrv nao tem stop por voz; loop segue mudo no SPU2). */
+ * espinhoso, 7 orbita, 8 drift_ready): on=1 comeca/retoma, on=0
+ * silencia (audsrv nao tem stop por voz; loop segue mudo no
+ * SPU2). Canal 8 = mesma voz SPU2 dedicada dos canais 4..7
+ * (musica 1/2, motor 3); drift_ready do original e' loop
+ * while-requested, nunca one-shot. */
 void audio_sfx_loop(int channel, const char *name, int on,
                     int volume_pct);
 #define AUDIO_CH_STAR    4
 #define AUDIO_CH_BLOOPER 5
 #define AUDIO_CH_SHELL   6
 #define AUDIO_CH_ORBIT   7
+#define AUDIO_CH_DRIFT   8
 
 /* ---- fase 7 frente A: voz/SFX espacial (falloff + pan) ----
  * Formula do original (decompilacao mkds-main, Sound/
@@ -136,7 +158,7 @@ void audio_sfx_loop(int channel, const char *name, int on,
  * Indices = gSoundFalloffs[] do original; OTHER_KART e' a curva
  * separada dos outros karts (max 95, nao 127). */
 #define AUDIO_FALLOFF_OTHER_KART (-1)
-#define AUDIO_FALLOFF_KART         0  /* kart do jogador: max 127 */
+#define AUDIO_FALLOFF_KART         0  /* kart do player: max 127 */
 #define AUDIO_FALLOFF_SHORT_RANGE  2  /* outer 380 DS */
 #define AUDIO_FALLOFF_MEDIUM_RANGE 3  /* outer 800 DS */
 #define AUDIO_FALLOFF_LONG_RANGE   4  /* outer 1100 DS */
@@ -144,7 +166,7 @@ void audio_sfx_loop(int channel, const char *name, int on,
 /* Nucleo puro (host-testavel, sem audsrv): fwd/side_left em
  * unidades de modelo (mundo/16), relativos ao ouvinte: fwd > 0 =
  * a frente, side_left > 0 = a esquerda. base_volume_pct e' o
- * volume "de perto" (passe 100 e deixe o falloff atenuar; nao
+ * volume "up close" (passe 100 e deixe o falloff atenuar; nao
  * passe os 55-60 antigos dos bots, atenuaria duas vezes).
  * Preenche volume_pct (0..100) e pan (-100..100); retorna 1 se
  * audivel (volume > 0), 0 se fora do outer (nao tocar). */
@@ -156,7 +178,7 @@ static inline int audio_spatial(int falloff_index, float fwd_model,
     /* {outer, mid, mid_vol, inner, max_vol} DS, InitSoundFalloffs:
      * [0] jogador, [1..15] gSoundFalloffs, extra = outros karts. */
     static const short tbl[17][5] = {
-        {800, 500, 47, 150, 127},  /* 0 kart do jogador */
+        {800, 500, 47, 150, 127},  /* 0 kart do player */
         {1100, 500, 71, 150, 95},  /* 1 */
         {380, 304, 66, 150, 95},   /* 2 short */
         {800, 500, 57, 150, 95},   /* 3 medium */
@@ -172,14 +194,14 @@ static inline int audio_spatial(int falloff_index, float fwd_model,
         {1400, 750, 55, 100, 110}, /* 13 */
         {1100, 600, 55, 100, 110}, /* 14 */
         {950, 525, 55, 100, 110},  /* 15 */
-        {800, 500, 47, 150, 95},   /* 16 = outros karts */
+        {800, 500, 47, 150, 95},   /* 16 = other karts */
     };
     int i = (falloff_index == AUDIO_FALLOFF_OTHER_KART) ? 16
           : (falloff_index < 0 || falloff_index > 15) ? 3
           : falloff_index;
     float outer = tbl[i][0], mid = tbl[i][1], mid_vol = tbl[i][2];
     float inner = tbl[i][3], max_vol = tbl[i][4];
-    float fwd = fwd_model * 16.0f;        /* modelo -> DS */
+    float fwd = fwd_model * 16.0f;        /* model -> DS */
     float side = side_left_model * 16.0f;
     float dist = sqrtf(fwd * fwd + side * side);
     float vol;
@@ -199,7 +221,7 @@ static inline int audio_spatial(int falloff_index, float fwd_model,
     if (vol > max_vol) vol = max_vol;
     int pan = 0;
     if (dist > 0.0f) {
-        /* atan2(forward,-side) em indice de volta, dobrado atras */
+        /* atan2(forward,-side) in index of lap, dobrado behind */
         float ang = 16384.0f + atan2f(side, fwd)
                     * (65536.0f / 6.283185307179586f);
         if (ang < 0.0f) ang += 65536.0f;

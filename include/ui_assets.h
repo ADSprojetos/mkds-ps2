@@ -1,7 +1,7 @@
 /* ui_assets.h - graficos ORIGINAIS de menu/HUD (fase 5, frente A).
  *
  * Assets externos gerados da ROM do usuario pelo conversor
- * (tools/extrator/ui_assets.py -> assets/ui/NAME.mk2u, formato MK2U v1
+ * (tools/extractor/ui_assets.py -> assets/ui/NAME.mk2u, formato MK2U v1
  * documentado la e em docs/FIDELIDADE-UI.md). Nada Nintendo no ELF:
  * sem o .mk2u, toda funcao de desenho retorna 0 e quem chama desenha
  * o fallback de primitivas/FontM da fase 4 (fallback limpo).
@@ -34,6 +34,10 @@
  * texturas 32x32 PSMT8, ~40 KB com CLUTs.
  *
  * Coordenadas: imagens guardam origem em pixels DS (256x192).
+ * Frente 32: arte de titulo/fundo pode vir com upscale limpo 2x
+ * (u32 reserved do registro = log2 do fator); w/h/origem fisicos
+ * dobram no arquivo, mas toda API aqui devolve/desenha em pixels
+ * logicos DS - chamador nao muda. Asset 2x exige este runtime.
  * ui_draw_image_ds() mapeia a tela DS inteira p/ a area segura CRT
  * (escala uniforme, centralizado); ui_draw_image() desenha em pixels
  * de tela 640x448 com escala propria (HUD nos cantos, ex. caixa de
@@ -69,48 +73,58 @@
 #define UI_MAX_NAME 24
 
 typedef struct {
-    const u8 *data;      /* MK2U em RAM (do chamador ou malloc proprio) */
+    const u8 *data;      /* MK2U in RAM (do chamador or malloc own) */
     u32 size;
-    void *owned;         /* != NULL se ui_assets_load_alloc alocou */
+    void *owned;         /* != NULL if ui_assets_load_alloc alocou */
     int num_images;
     int num_layouts;
     GSTEXTURE *textures; /* malloc: num_images, upload lazy */
-    u8 *uploaded;        /* malloc: flag por imagem */
-    u32 vram_uploaded;   /* bytes alocados na VRAM nesta residencia */
-    int filter_linear;   /* 1 = bilinear, 0 = nearest (padrao, DS) */
+    u8 *uploaded;        /* malloc: flag by image */
+    u32 vram_uploaded;   /* bytes alocados in the VRAM in this residencia */
+    int filter_linear;   /* 1 = bilinear, 0 = nearest (default, DS) */
     char bundle_name[28];
 } UiBundle;
 
-/* Carrega via assets_load_file p/ buf do chamador (buf precisa viver
+/* Contrato dos load_*: bundle zerado (static/memset) ou ja carregado
+ * (recarregar libera o anterior; fase 19). Nunca lixo de pilha.
+ * Carrega via assets_load_file p/ buf do chamador (buf precisa viver
  * enquanto o bundle for usado). Retorna 0 ok, <0 erro/ausente. */
 int ui_assets_load(UiBundle *b, const char *name, void *buf, u32 buf_size);
-/* Igual, mas aloca a RAM (malloc max_bytes) e libera no unload. */
+/* Equal, but allocates a RAM (malloc max_bytes) e frees no unload. */
 int ui_assets_load_alloc(UiBundle *b, const char *name, u32 max_bytes);
-/* Valida um MK2U ja em RAM (host test / buffer proprio). */
+/* Valid a MK2U already in RAM (host test / buffer own). */
 int ui_assets_load_mem(UiBundle *b, const void *buf, u32 size);
 void ui_assets_unload(UiBundle *b);
 int ui_assets_valid(const UiBundle *b);
 
-/* Apos gsKit_vram_clear (+ fonte): marca tudo p/ re-upload lazy. */
+/* After gsKit_vram_clear (+ font): marca tudo p/ re-upload lazy. */
 void ui_assets_invalidate(UiBundle *b);
 void ui_assets_set_filter(UiBundle *b, int linear);
 
-/* Indice da imagem pelo nome, -1 se nao existe. */
+/* Index of the image by the name, -1 if not existe. */
 int ui_assets_find(const UiBundle *b, const char *name);
-/* Dimensoes/origem (pixels DS) por nome; 0 ok, <0 nao achou. */
+/* Dimensoes/origem (pixels DS) by name; 0 ok, <0 not achou. */
 int ui_assets_image_info(const UiBundle *b, const char *name,
                          int *w, int *h, int *origin_x, int *origin_y);
 /* Sobe p/ VRAM as imagens com o prefixo (NULL = todas) ainda nao
  * residentes. Retorna bytes de VRAM alocados nesta chamada. */
 int ui_assets_preupload(GSGLOBAL *gs, UiBundle *b, const char *prefix);
+/* Teto de uploads lazy por frame (bytes de VRAM): chamar no inicio
+ * do desenho do menu. Imagem que nao couber no orcamento do frame
+ * fica pendente (uploaded=0) e sobe no frame seguinte, em vez de
+ * todas subirem num frame so quando o bundle fica pronto (relato
+ * 2026-12-22: trava na selecao de personagem). Pelo menos 1 upload
+ * por frame sempre acontece. bytes<=0 = sem teto. */
+void ui_assets_upload_budget_reset(int bytes);
 
 /* Desenha em pixels de tela: (x,y) e' a ancora; o canto da imagem
  * fica em (x + origin_x*scale, y + origin_y*scale). Retorna 1 se
  * desenhou, 0 se bundle/imagem ausente (fallback do chamador). */
 int ui_draw_image(GSGLOBAL *gs, UiBundle *b, const char *name,
                   float x, float y, float scale, int z);
-/* Desenha em coordenadas DS (256x192) mapeadas p/ a area segura CRT:
- * escala uniforme UI_DS_SCALE, tela DS centralizada. */
+/* Desenha em coordenadas DS (256x192) mapeadas p/ a tela unica:
+ * PAR 4:3 (sx/sy=1,0714, frente 23), tela DS centrada em x=320
+ * dentro da area segura (x=40..600, y=28..420 em 640x448). */
 int ui_draw_image_ds(GSGLOBAL *gs, UiBundle *b, const char *name,
                      float ds_x, float ds_y, int z);
 /* Fase 15 frente E: escala anisotropica (sx != sy). O framebuffer
@@ -147,14 +161,14 @@ int ui_layout_entry(const UiBundle *b, const char *group, int index,
                     char *image_name, int name_cap,
                     int *x, int *y, int *flags);
 
-/* Escala/origem da tela DS na area segura CRT (640x448). */
+/* Scale vertical/origem of the screen DS mapeada (640x448, PAR). */
 float ui_ds_scale(void);
-void ui_ds_origin(float *x, float *y); /* canto da tela DS mapeada */
+void ui_ds_origin(float *x, float *y); /* corner of the screen DS mapeada */
 
 /* ---- Caixa de item / icones (hud.mk2u) ----
  * item_id usa os valores ITEM_* de items.h (0..17, ITEM_NONE=19),
  * sem depender do header: a tabela de nomes fica em ui_assets.c. */
-const char *ui_item_icon_name(int item_id); /* NULL se sem icone */
+const char *ui_item_icon_name(int item_id); /* NULL if without icon */
 /* Moldura original (itembox_frame, 38x38 DS) + icone centrado.
  * (x,y) = canto superior esquerdo da moldura, scale em px de tela
  * por px DS (2.0 = moldura de 76 px). item_id=ITEM_NONE so moldura. */

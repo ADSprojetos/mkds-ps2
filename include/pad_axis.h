@@ -29,4 +29,21 @@ static inline float pad_axis_normalize(unsigned char v, int analog_on)
     return f;
 }
 
+/* Frente 26: mescla D-Pad (digital) com o eixo analogico.
+ * neg/pos = direcoes opostas apertadas (esq/dir ou cima/baixo).
+ * Antes o D-Pad so alimentava o eixo se o analogico estivesse
+ * EXATAMENTE neutro: analogico levemente fora do centro (ou
+ * segurado) anulava o D-Pad inteiro, e nao dava p/ corrigir no
+ * digital nem cancelar com o sentido contrario. Agora:
+ *  - uma direcao apertada: eixo = +-1 (digital exato, snaking);
+ *  - as duas apertadas: eixo = 0 (se anulam, sem vies);
+ *  - nenhuma: vale o analogico proporcional. */
+static inline float pad_axis_merge_dpad(float axis, int neg, int pos)
+{
+    if (neg && pos) return 0.0f;
+    if (pos) return 1.0f;
+    if (neg) return -1.0f;
+    return axis;
+}
+
 #endif

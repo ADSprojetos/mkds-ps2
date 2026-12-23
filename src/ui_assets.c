@@ -8,7 +8,7 @@
 #include <gsTexture.h>
 #include "ui_assets.h"
 
-/* Shim de host (tests/shim) nao declara o sprite texturizado. */
+/* Shim of host (tests/shim) not declara o sprite texturizado. */
 #ifndef gsKit_prim_sprite_texture
 void gsKit_prim_sprite_texture_3d(GSGLOBAL *gs, const GSTEXTURE *tex,
                                   float x1, float y1, int iz1,
@@ -34,15 +34,42 @@ static const u8 *image_entry(const UiBundle *b, int idx)
 {
     return b->data + rd32(b->data + 20) + idx * IMG_SIZE;
 }
+/* Frente 32: u32 reserved (offset 60) da imagem:
+ *   0 = normal (NEAREST, 1x)
+ *   1 = upscale limpo 2x (w/h/ox/oy FISICOS dobrados; geometria
+ *       devolvida/desenhada e' logica DS, layout/PAR nao mudam)
+ *   2 = filtro LINEAR nesta imagem (arte de titulo/fundo: render
+ *       com gradiente desenhado em escala nao-inteira 2,5x2,33 -
+ *       NEAREST faz quadrado do xadrez com 2 ou 3 px alternando e
+ *       diagonal do logo em degrau grosso; LINEAR regulariza sem
+ *       custo de RAM/VRAM. Icone/botao/pixel-font segue NEAREST.)
+ * O 2x limpo (mesmo acabamento dos modelos) esta pronto no
+ * script, mas exige arena maior e isso adianta o crash latente
+ * da selecao no PCSX2 - ver mem_blocks.h. */
+static int img_factor(const u8 *e) { return rd32(e + 60) == 1 ? 2 : 1; }
+static int img_linear(const u8 *e) { return rd32(e + 60) == 2; }
+
 static const u8 *layout_entry(const UiBundle *b, int idx)
 {
     return b->data + rd32(b->data + 24) + idx * LAY_SIZE;
 }
 
+/* Fase 19 (auditoria): recarregar num bundle ja carregado vazava
+ * textures/uploaded/owned (memset perdia os ponteiros; LeakSanitizer
+ * no ui_host_test). Contrato: bundle zerado (static/memset) ou ja
+ * carregado -- nunca lixo de pilha. */
+static void bundle_reset(UiBundle *b)
+{
+    free(b->textures);
+    free(b->uploaded);
+    free(b->owned);
+    memset(b, 0, sizeof(*b));
+}
+
 int ui_assets_load_mem(UiBundle *b, const void *buf, u32 size)
 {
     if (!b) return -1;
-    memset(b, 0, sizeof(*b));
+    bundle_reset(b);
     b->filter_linear = 0; /* DS: nearest (sprites/UI pixel art) */
     const u8 *d = (const u8 *)buf;
     if (!d || size < 64 || memcmp(d, "MK2U", 4) != 0) return -2;
@@ -52,20 +79,39 @@ int ui_assets_load_mem(UiBundle *b, const void *buf, u32 size)
     int ni = (int)rd32(d + 12), nl = (int)rd32(d + 16);
     u32 ofs_img = rd32(d + 20), ofs_lay = rd32(d + 24);
     if (ni < 0 || ni > 4096 || nl < 0 || nl > 4096) return -5;
-    if (ofs_img + (u32)ni * IMG_SIZE > total ||
-        ofs_lay + (u32)nl * LAY_SIZE > total) return -6;
-    /* valida cada imagem (offsets/dimensoes) p/ nunca ler fora */
+    /* Correcao 2026-12-22: checagens sem overflow de u32 (somar
+     * offset+tamanho podia dar a volta e passar), tamanhos exatos
+     * por formato e nome/grupo com NUL garantido antes de qualquer
+     * strcmp. Bundle fora do padrao = erro e fallback, nunca crash. */
+    if (ofs_img > total || (u32)ni * IMG_SIZE > total - ofs_img ||
+        ofs_lay > total || (u32)nl * LAY_SIZE > total - ofs_lay)
+        return -6;
+    /* valid each image (offsets/dimensoes) p/ never ler outside */
     for (int i = 0; i < ni; i++) {
         const u8 *e = d + ofs_img + i * IMG_SIZE;
         int w = rd16(e + 28), h = rd16(e + 30);
         int tw = rd16(e + 32), th = rd16(e + 34);
         u32 doff = rd32(e + 40), dsize = rd32(e + 44);
         u32 coff = rd32(e + 48), csize = rd32(e + 52);
+        if (!memchr(e, 0, UI_MAX_NAME)) return -8;
         if (w <= 0 || h <= 0 || tw < w || th < h || tw > 1024 || th > 1024)
             return -7;
         if ((tw & (tw - 1)) || (th & (th - 1))) return -7;
-        if (e[36] > 2 || doff + dsize > total) return -8;
-        if (csize && coff + csize > total) return -8;
+        if (e[36] > 2 || rd32(e + 60) > 2) return -8;
+        /* 0=PSMT8: tw*th + CLUT 1024; 1=PSMT4: tw*th/2 + CLUT 64;
+         * 2=CT32: tw*th*4, sem CLUT (mesma conta do upload). */
+        u32 exp_d = e[36] == 0 ? (u32)tw * th
+                  : e[36] == 1 ? (u32)tw * th / 2
+                               : (u32)tw * th * 4;
+        u32 exp_c = e[36] == 0 ? 1024 : e[36] == 1 ? 64 : 0;
+        if (dsize != exp_d || csize != exp_c) return -8;
+        if (doff > total || dsize > total - doff) return -8;
+        if (csize && (coff > total || csize > total - coff)) return -8;
+    }
+    for (int i = 0; i < nl; i++) {
+        const u8 *l = d + ofs_lay + i * LAY_SIZE;
+        if (!memchr(l, 0, 16)) return -8; /* group: 16 B, img in +16 */
+        if (rd16(l + 16) >= ni) return -8;
     }
     b->textures = calloc(ni > 0 ? ni : 1, sizeof(GSTEXTURE));
     b->uploaded = calloc(ni > 0 ? ni : 1, 1);
@@ -86,7 +132,7 @@ int ui_assets_load_mem(UiBundle *b, const void *buf, u32 size)
 int ui_assets_load(UiBundle *b, const char *name, void *buf, u32 buf_size)
 {
     if (!b || !name || !buf) return -1;
-    memset(b, 0, sizeof(*b));
+    bundle_reset(b);
     int n = assets_load_file(name, buf, buf_size);
     if (n <= 0) return -10;
     return ui_assets_load_mem(b, buf, (u32)n);
@@ -95,11 +141,20 @@ int ui_assets_load(UiBundle *b, const char *name, void *buf, u32 buf_size)
 int ui_assets_load_alloc(UiBundle *b, const char *name, u32 max_bytes)
 {
     if (!b || !name || max_bytes == 0) return -1;
-    memset(b, 0, sizeof(*b));
+    bundle_reset(b);
     void *buf = malloc(max_bytes);
     if (!buf) return -11;
     int n = assets_load_file(name, buf, max_bytes);
     if (n <= 0) { free(buf); return -10; }
+    /* Correcao 2026-12-22 (travamento da tela principal): o preload
+     * do boot carrega os 11 bundles de menu de uma vez e cada um
+     * ficava com o malloc de max_bytes (1 MB) preso p/ sempre --
+     * 11-12 MB dos 32 MB do EE, embora os arquivos somem ~4,45 MB.
+     * Encolhe p/ o tamanho real ANTES do load_mem (b->data aponta
+     * p/ buf; realloc depois poderia mover o bloco). Se o realloc
+     * falhar, segue com o buffer original: nunca pior que antes. */
+    void *shrunk = realloc(buf, (size_t)n);
+    if (shrunk) buf = shrunk;
     int rc = ui_assets_load_mem(b, buf, (u32)n);
     if (rc != 0) { free(buf); return rc; }
     b->owned = buf;
@@ -109,10 +164,7 @@ int ui_assets_load_alloc(UiBundle *b, const char *name, u32 max_bytes)
 void ui_assets_unload(UiBundle *b)
 {
     if (!b) return;
-    free(b->textures);
-    free(b->uploaded);
-    free(b->owned);
-    memset(b, 0, sizeof(*b));
+    bundle_reset(b);
 }
 
 int ui_assets_valid(const UiBundle *b)
@@ -132,15 +184,49 @@ void ui_assets_set_filter(UiBundle *b, int linear)
     if (b) b->filter_linear = linear ? 1 : 0;
 }
 
+/* Comparacao limitada ao campo fixo do arquivo (nome 24 B, grupo
+ * de layout 16 B): nunca le alem do campo, mesmo se um bundle
+ * futuro vier sem o NUL que a validacao do load_mem exige. */
+static int field_eq(const u8 *field, int field_size, const char *s)
+{
+    const u8 *nul = memchr(field, 0, field_size);
+    if (!nul) return 0;
+    size_t len = (size_t)(nul - field);
+    return strlen(s) == len && memcmp(field, s, len) == 0;
+}
+
 int ui_assets_find(const UiBundle *b, const char *name)
 {
     if (!ui_assets_valid(b) || !name) return -1;
-    for (int i = 0; i < b->num_images; i++) {
-        const char *n = (const char *)image_entry(b, i);
-        if (strncmp(n, name, UI_MAX_NAME) == 0 && n[UI_MAX_NAME - 1] == 0)
+    /* Cache direto (fps30): menu/HUD buscam os mesmos nomes todo
+     * frame e a varredura linear custava ate 173 strcmp/desenho
+     * na selecao. Hit so vale apos validar o nome na entrada
+     * cacheada (bundle trocado no mesmo endereco nao engana). */
+    static struct {
+        const u8 *data; int num; int idx; char name[UI_MAX_NAME];
+    } cache[64];
+    unsigned h = 2166136261u;
+    for (const char *p = name; *p; p++)
+        h = (h ^ (u8)*p) * 16777619u;
+    h ^= (unsigned)(size_t)b->data >> 4;
+    int slot = (int)(h & 63u);
+    if (cache[slot].data == b->data &&
+        cache[slot].num == b->num_images &&
+        cache[slot].idx >= 0 && cache[slot].idx < b->num_images &&
+        strcmp(cache[slot].name, name) == 0 &&
+        field_eq(image_entry(b, cache[slot].idx), UI_MAX_NAME,
+                 name))
+        return cache[slot].idx;
+    for (int i = 0; i < b->num_images; i++)
+        if (field_eq(image_entry(b, i), UI_MAX_NAME, name)) {
+            if (strlen(name) < UI_MAX_NAME) {
+                cache[slot].data = b->data;
+                cache[slot].num = b->num_images;
+                cache[slot].idx = i;
+                snprintf(cache[slot].name, UI_MAX_NAME, "%s", name);
+            }
             return i;
-        if (strcmp(n, name) == 0) return i;
-    }
+        }
     return -1;
 }
 
@@ -150,11 +236,20 @@ int ui_assets_image_info(const UiBundle *b, const char *name,
     int i = ui_assets_find(b, name);
     if (i < 0) return -1;
     const u8 *e = image_entry(b, i);
-    if (w) *w = rd16(e + 28);
-    if (h) *h = rd16(e + 30);
-    if (origin_x) *origin_x = rds16(e + 24);
-    if (origin_y) *origin_y = rds16(e + 26);
+    int f = img_factor(e); /* front 32: geometria logic DS */
+    if (w) *w = rd16(e + 28) / f;
+    if (h) *h = rd16(e + 30) / f;
+    if (origin_x) *origin_x = rds16(e + 24) / f;
+    if (origin_y) *origin_y = rds16(e + 26) / f;
     return 0;
+}
+
+static int g_upload_budget = -1; /* <0 without cap */
+static int g_uploads_frame = 0;
+void ui_assets_upload_budget_reset(int bytes)
+{
+    g_upload_budget = bytes;
+    g_uploads_frame = 0;
 }
 
 static int upload_image(GSGLOBAL *gs, UiBundle *b, int idx)
@@ -172,8 +267,9 @@ static int upload_image(GSGLOBAL *gs, UiBundle *b, int idx)
     gt->Height = th;
     gt->PSM = (fmt == 1) ? GS_PSM_T4 : (fmt == 2) ? GS_PSM_CT32 : GS_PSM_T8;
     gt->ClutPSM = GS_PSM_CT32;
-    gt->ClutStorageMode = 0; /* CSM1: CLUT PSMT8 ja vem swizzlada */
-    gt->Filter = b->filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
+    gt->ClutStorageMode = 0; /* CSM1: CLUT PSMT8 already comes swizzlada */
+    gt->Filter = (b->filter_linear || img_linear(e))
+        ? GS_FILTER_LINEAR : GS_FILTER_NEAREST; /* front 32 */
     gt->Mem = (u32 *)(b->data + rd32(e + 40));
     gt->Clut = (u32 *)(b->data + rd32(e + 48));
     u32 data_bytes = gsKit_texture_size(tw, th, gt->PSM);
@@ -181,11 +277,15 @@ static int upload_image(GSGLOBAL *gs, UiBundle *b, int idx)
                      : (fmt == 0) ? gsKit_texture_size(16, 16, GS_PSM_CT32)
                                   : gsKit_texture_size(8, 2, GS_PSM_CT32);
     u32 need = ((data_bytes + clut_bytes) + 255u) & ~255u;
+    if (g_upload_budget >= 0 && g_uploads_frame > 0 &&
+        (int)need > g_upload_budget)
+        return 0; /* pending: goes up no next frame */
+    /* Teto de contagem (fps30): muitas texturas pequenas num
+     * frame = muitas transferencias DMA seguidas; espalha. */
+    if (g_upload_budget >= 0 && g_uploads_frame >= 8)
+        return 0;
     if (gs->CurrentPointer != 0 &&
         gs->CurrentPointer + need > 4u * 1024u * 1024u) {
-        printf("MKDS-PS2: VRAM cheia, imagem UI %d nao subiu "
-               "(ponteiro %u, precisa %u)\n",
-               idx, gs->CurrentPointer, need);
         b->uploaded[idx] = 2;
         return 0;
     }
@@ -193,12 +293,16 @@ static int upload_image(GSGLOBAL *gs, UiBundle *b, int idx)
     gt->VramClut = clut_bytes
         ? gsKit_vram_alloc(gs, clut_bytes, GSKIT_ALLOC_USERBUFFER) : 0;
     if (!gt->Vram || (clut_bytes && !gt->VramClut)) {
-        printf("MKDS-PS2: VRAM cheia, imagem UI %d nao subiu\n", idx);
         b->uploaded[idx] = 2;
         return 0;
     }
     gsKit_texture_upload(gs, gt);
     b->uploaded[idx] = 1;
+    if (g_upload_budget >= 0) {
+        g_upload_budget -= (int)need;
+        if (g_upload_budget < 0) g_upload_budget = 0;
+        g_uploads_frame++;
+    }
     b->vram_uploaded += data_bytes + clut_bytes;
     return (int)(data_bytes + clut_bytes);
 }
@@ -206,6 +310,8 @@ static int upload_image(GSGLOBAL *gs, UiBundle *b, int idx)
 int ui_assets_preupload(GSGLOBAL *gs, UiBundle *b, const char *prefix)
 {
     if (!gs || !ui_assets_valid(b)) return -1;
+    int saved_budget = g_upload_budget;
+    g_upload_budget = -1; /* preupload e' in screen of load */
     int total = 0;
     size_t plen = prefix ? strlen(prefix) : 0;
     for (int i = 0; i < b->num_images; i++) {
@@ -213,17 +319,18 @@ int ui_assets_preupload(GSGLOBAL *gs, UiBundle *b, const char *prefix)
         if (plen && strncmp(n, prefix, plen) != 0) continue;
         total += upload_image(gs, b, i);
     }
+    g_upload_budget = saved_budget;
     return total;
 }
 
-/* Desenha sub-retangulo (texels u0,v0..u1,v1) em (dx,dy,dw,dh) tela. */
+/* Draws sub-retangulo (texels u0,v0..u1,v1) in (dx,dy,dw,dh) tela. */
 static int draw_rect(GSGLOBAL *gs, UiBundle *b, int idx,
                      float dx, float dy, float dw, float dh,
                      float u0, float v0, float u1, float v1, int z)
 {
     if (dw <= 0 || dh <= 0 || u1 <= u0 || v1 <= v0) return 0;
     upload_image(gs, b, idx);
-    if (b->uploaded[idx] != 1) return 0; /* VRAM cheia: nao desenha lixo */
+    if (b->uploaded[idx] != 1) return 0; /* VRAM full: not draws lixo */
     gsKit_prim_sprite_texture(gs, &b->textures[idx],
                               dx, dy, u0, v0, dx + dw, dy + dh, u1, v1,
                               z, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0));
@@ -237,33 +344,53 @@ int ui_draw_image(GSGLOBAL *gs, UiBundle *b, const char *name,
     int idx = ui_assets_find(b, name);
     if (idx < 0) return 0;
     const u8 *e = image_entry(b, idx);
-    float dx = x + rds16(e + 24) * scale;
-    float dy = y + rds16(e + 26) * scale;
+    float sc = scale / (float)img_factor(e); /* front 32 */
+    float dx = x + rds16(e + 24) * sc;
+    float dy = y + rds16(e + 26) * sc;
     return draw_rect(gs, b, idx, dx, dy,
-                     rd16(e + 28) * scale, rd16(e + 30) * scale,
+                     rd16(e + 28) * sc, rd16(e + 30) * sc,
                      0, 0, rd16(e + 28), rd16(e + 30), z);
 }
 
+/* Frente 23 (PAR): a tela DS 256x192 mapeada p/ a tela unica
+ * 640x448 exibida em 4:3. Escala uniforme (2,104) deixava toda
+ * arte deste caminho (titulos, paineis, picture) 6,7% espremida
+ * na horizontal ao lado dos botoes ui_img e do fundo ui_full, que
+ * ja tem PAR. Agora sx/sy = 1,0714 (sem distorcao na exibicao),
+ * com a tela DS centrada em x=320 (mesmo centro dos botoes e do
+ * rodape) e dentro da area segura: x=40..600, y=28..420.
+ * menu_bnll_map() (menu.c) usa EXATAMENTE este mapa p/ o texto
+ * BNLL cair sobre os paineis desenhados aqui. */
+static void ui_ds_scales(float *sx, float *sy)
+{
+    /* width limitada by the margem right safe (600-320=280) */
+    float w = 2.0f * (MKDS_SAFE_RIGHT - MKDS_SCREEN_W * 0.5f);
+    *sx = w / 256.0f;                 /* 560/256 = 2,1875 */
+    *sy = *sx / 1.0714286f;           /* 2,0417; h = 392 */
+}
 float ui_ds_scale(void)
 {
-    float sx = (MKDS_SAFE_RIGHT - MKDS_SAFE_LEFT) / 256.0f;
-    float sy = (MKDS_SAFE_BOT - MKDS_SAFE_TOP) / 192.0f;
-    return sx < sy ? sx : sy;
+    float sx, sy;
+    ui_ds_scales(&sx, &sy);
+    return sy; /* scale vertical (compatibilidade) */
 }
 
 void ui_ds_origin(float *x, float *y)
 {
-    float s = ui_ds_scale();
-    if (x) *x = (MKDS_SCREEN_W - 256.0f * s) * 0.5f;
-    if (y) *y = (MKDS_SCREEN_H - 192.0f * s) * 0.5f;
+    float sx, sy;
+    ui_ds_scales(&sx, &sy);
+    if (x) *x = (MKDS_SCREEN_W - 256.0f * sx) * 0.5f;
+    if (y) *y = (MKDS_SCREEN_H - 192.0f * sy) * 0.5f;
 }
 
 int ui_draw_image_ds(GSGLOBAL *gs, UiBundle *b, const char *name,
                      float ds_x, float ds_y, int z)
 {
-    float ox, oy, s = ui_ds_scale();
+    float ox, oy, sx, sy;
+    ui_ds_scales(&sx, &sy);
     ui_ds_origin(&ox, &oy);
-    return ui_draw_image(gs, b, name, ox + ds_x * s, oy + ds_y * s, s, z);
+    return ui_draw_image_xy(gs, b, name, ox + ds_x * sx,
+                            oy + ds_y * sy, sx, sy, z);
 }
 
 /* Fase 15 frente E: ver ui_assets.h (PAR do framebuffer 640x448
@@ -275,10 +402,11 @@ int ui_draw_image_xy(GSGLOBAL *gs, UiBundle *b, const char *name,
     int idx = ui_assets_find(b, name);
     if (idx < 0) return 0;
     const u8 *e = image_entry(b, idx);
-    float dx = x + rds16(e + 24) * sx;
-    float dy = y + rds16(e + 26) * sy;
+    float f = (float)img_factor(e); /* front 32 */
+    float dx = x + rds16(e + 24) * (sx / f);
+    float dy = y + rds16(e + 26) * (sy / f);
     return draw_rect(gs, b, idx, dx, dy,
-                     rd16(e + 28) * sx, rd16(e + 30) * sy,
+                     rd16(e + 28) * (sx / f), rd16(e + 30) * (sy / f),
                      0, 0, rd16(e + 28), rd16(e + 30), z);
 }
 
@@ -301,7 +429,7 @@ int ui_layout_count(const UiBundle *b, const char *group)
     if (!ui_assets_valid(b) || !group) return 0;
     int n = 0;
     for (int i = 0; i < b->num_layouts; i++)
-        if (strcmp((const char *)layout_entry(b, i), group) == 0) n++;
+        if (field_eq(layout_entry(b, i), 16, group)) n++;
     return n;
 }
 
@@ -313,7 +441,7 @@ int ui_layout_entry(const UiBundle *b, const char *group, int index,
     int seen = 0;
     for (int i = 0; i < b->num_layouts; i++) {
         const u8 *l = layout_entry(b, i);
-        if (strcmp((const char *)l, group) != 0) continue;
+        if (!field_eq(l, 16, group)) continue;
         if (seen++ != index) continue;
         int img = rd16(l + 16);
         if (img >= b->num_images) return -2;
@@ -347,7 +475,7 @@ int ui_draw_layout(GSGLOBAL *gs, UiBundle *b, const char *group,
     return drawn;
 }
 
-/* ---- caixa de item: nomes na ordem ITEM_* de items.h (0..17) ---- */
+/* ---- box of item: names in the order ITEM_* of items.h (0..17) ---- */
 static const char *const item_icon_names[18] = {
     "item_green_shell",  /* 0 ITEM_GREEN_SHELL */
     "item_red_shell",    /* 1 ITEM_RED_SHELL */
@@ -387,17 +515,18 @@ static int draw_icon_clipped(GSGLOBAL *gs, UiBundle *b, int item_id,
     int idx = ui_assets_find(b, name);
     if (idx < 0) return 0;
     const u8 *e = image_entry(b, idx);
-    int w = rd16(e + 28), h = rd16(e + 30);
-    /* icone ancorado no centro da janela (origem da celula = centro) */
-    float dx = win_x + (16.0f + rds16(e + 24)) * scale;
-    float dy = win_y + (16.0f + rds16(e + 26) + y_off_ds) * scale;
+    int f = img_factor(e); /* front 32: geometria logic, UV fisico */
+    int w = rd16(e + 28) / f, h = rd16(e + 30) / f;
+    /* icon ancorado no center of the window (source of the celula = center) */
+    float dx = win_x + (16.0f + rds16(e + 24) / f) * scale;
+    float dy = win_y + (16.0f + rds16(e + 26) / f + y_off_ds) * scale;
     float dw = w * scale, dh = h * scale;
-    float u0 = 0, v0 = 0, u1 = w, v1 = h;
+    float u0 = 0, v0 = 0, u1 = rd16(e + 28), v1 = rd16(e + 30);
     float win_w = 32.0f * scale, win_h = 32.0f * scale;
-    if (dx < win_x) { u0 += (win_x - dx) / scale; dw -= win_x - dx; dx = win_x; }
-    if (dy < win_y) { v0 += (win_y - dy) / scale; dh -= win_y - dy; dy = win_y; }
-    if (dx + dw > win_x + win_w) { u1 -= (dx + dw - win_x - win_w) / scale; dw = win_x + win_w - dx; }
-    if (dy + dh > win_y + win_h) { v1 -= (dy + dh - win_y - win_h) / scale; dh = win_y + win_h - dy; }
+    if (dx < win_x) { u0 += (win_x - dx) / scale * f; dw -= win_x - dx; dx = win_x; }
+    if (dy < win_y) { v0 += (win_y - dy) / scale * f; dh -= win_y - dy; dy = win_y; }
+    if (dx + dw > win_x + win_w) { u1 -= (dx + dw - win_x - win_w) / scale * f; dw = win_x + win_w - dx; }
+    if (dy + dh > win_y + win_h) { v1 -= (dy + dh - win_y - win_h) / scale * f; dh = win_y + win_h - dy; }
     return draw_rect(gs, b, idx, dx, dy, dw, dh, u0, v0, u1, v1, z);
 }
 
@@ -430,7 +559,7 @@ int ui_draw_item_roulette(GSGLOBAL *gs, UiBundle *b, float x, float y,
         return drawn;
     }
     if (scroll_y_px > 32) scroll_y_px = 32;
-    /* tira rolando p/ baixo: lower sai por baixo, upper entra por cima */
+    /* tira rolando p/ down: lower exits by down, upper enters by up */
     drawn |= draw_icon_clipped(gs, b, lower_item, win_x, win_y, scale,
                                (float)scroll_y_px, z + 1);
     drawn |= draw_icon_clipped(gs, b, upper_item, win_x, win_y, scale,

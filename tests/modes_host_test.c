@@ -73,10 +73,14 @@ static void test_tt_ghost(void)
     CHECK(tt_init(&tt, 5, 3) == 0, "tt init");
     CHECK(tt_race_config(&tt).bot_count == 0 &&
           tt_race_config(&tt).items_enabled == 0, "TT sozinho sem itens");
-    CHECK(tt_on_lap_crossed(&tt, 3600) == 1, "volta 1");
-    CHECK(tt_on_lap_crossed(&tt, 7000) == 1, "volta 2");
-    CHECK(tt_on_lap_crossed(&tt, 10500) == 2 && tt.finished, "fim TT");
-    CHECK(tt.best_lap_frames == 3400 && tt.total_frames == 10500,
+    /* Frente 27: 1o cruzamento e a largada (lap 0->1), nao fecha
+     * volta; sem isso best_lap saia ~30f e o TT acabava em 2 voltas. */
+    CHECK(tt_on_lap_crossed(&tt, 100) == 0 && tt.best_lap_frames == 0,
+          "largada abre a volta 1");
+    CHECK(tt_on_lap_crossed(&tt, 3700) == 1, "volta 1");
+    CHECK(tt_on_lap_crossed(&tt, 7100) == 1, "volta 2");
+    CHECK(tt_on_lap_crossed(&tt, 10600) == 2 && tt.finished, "fim TT");
+    CHECK(tt.best_lap_frames == 3400 && tt.total_frames == 10600,
           "melhor volta/total %u/%u", tt.best_lap_frames, tt.total_frames);
     modes_progress_init(&prog);
     CHECK(tt_apply_records(&prog, &tt) == 3, "recordes novos");
@@ -125,8 +129,9 @@ static void test_vs(void)
     CHECK(vs.current_track == 31, "pista inicial");
     CHECK(vs_record_race(&vs, race) == 0, "vs corrida 1");
     CHECK(vs.current_track == 0, "ordered da volta 31->0");
-    CHECK(vs.points[2] == 10 && vs.points[0] == 8 && vs.points[7] == 0,
-          "pontos VS (slot sem kart ignorado)");
+    /* 4 karts ativos: tabela rankpoint.rpt = 10/7/4/1 */
+    CHECK(vs.points[2] == 10 && vs.points[0] == 7 && vs.points[7] == 0,
+          "pontos VS 4 karts (slot sem kart ignorado)");
     CHECK(vs_record_race(&vs, race) == 0 && vs.done, "serie de 2 termina");
     CHECK(vs_record_race(&vs, race) == -1, "serie done recusa");
     rules.track_order = VS_TRACK_RANDOM; rules.race_count = 0;
@@ -145,49 +150,73 @@ static void test_battle(void)
 {
     BattleState b;
     int i, ev;
+    /* Balloon original: 1 inflado + 4 reserva, maximo 3. */
     CHECK(battle_init(&b, BATTLE_BALLOON, 8, -1) == 0, "balloon init");
-    CHECK(b.balloons[0] == 3 && b.reserve[0] == 2, "3 inflados + 2 reserva");
+    CHECK(b.balloons[0] == 1 && b.reserve[0] == 4, "1 inflado + 4 reserva");
     ev = battle_hit(&b, 1, 0);
-    CHECK((ev & BATTLE_EV_HIT) && b.balloons[1] == 2 && b.score[0] == 1,
-          "hit perde balao, atacante pontua");
-    /* Encher segurando Circulo/L2: 45 frames = +1, ate o limite */
+    CHECK((ev & BATTLE_EV_HIT) && (ev & BATTLE_EV_ELIMINATED) &&
+          b.balloons[1] == 0 && !b.alive[1] && b.score[0] == 1,
+          "hit no unico balao elimina, atacante pontua");
+    /* Encher segurando Circulo/L2: 45 frames = +1, ate 3 */
     for (i = 0; i < BATTLE_INFLATE_FRAMES - 1; i++)
-        ev = battle_inflate_hold(&b, 1, 1);
-    CHECK(ev == 0 && b.balloons[1] == 2, "ainda enchendo");
-    ev = battle_inflate_hold(&b, 1, 1);
-    CHECK((ev & BATTLE_EV_INFLATED) && b.balloons[1] == 3 && b.reserve[1] == 1,
-          "balao enchido");
-    battle_inflate_hold(&b, 1, 0); /* solta: zera progresso */
-    for (i = 0; i < BATTLE_INFLATE_FRAMES; i++) battle_inflate_hold(&b, 1, 1);
-    CHECK(b.balloons[1] == 4 && b.reserve[1] == 0, "reserva esgotada");
-    for (i = 0; i < BATTLE_INFLATE_FRAMES * 2; i++) battle_inflate_hold(&b, 1, 1);
-    CHECK(b.balloons[1] == 4, "sem reserva nao enche alem");
-    /* Eliminar todos menos o jogador */
-    for (i = 1; i < 8; i++)
+        ev = battle_inflate_hold(&b, 0, 1);
+    CHECK(ev == 0 && b.balloons[0] == 1, "ainda enchendo");
+    ev = battle_inflate_hold(&b, 0, 1);
+    CHECK((ev & BATTLE_EV_INFLATED) && b.balloons[0] == 2 &&
+          b.reserve[0] == 3, "balao enchido");
+    battle_inflate_hold(&b, 0, 0); /* solta: zera progresso */
+    for (i = 0; i < BATTLE_INFLATE_FRAMES; i++) battle_inflate_hold(&b, 0, 1);
+    CHECK(b.balloons[0] == 3 && b.reserve[0] == 2, "maximo 3 inflados");
+    for (i = 0; i < BATTLE_INFLATE_FRAMES * 2; i++)
+        battle_inflate_hold(&b, 0, 1);
+    CHECK(b.balloons[0] == 3 && b.reserve[0] == 2,
+          "no maximo nao enche nem gasta reserva");
+    /* Eliminar todos menos o jogador fecha por hit (sem relogio) */
+    for (i = 2; i < 8; i++)
         while (b.alive[i]) battle_hit(&b, i, 0);
     CHECK(b.over && b.winner == 0, "ultimo vivo vence (winner=%d)", b.winner);
-    /* Fim por tempo: mais baloes vence */
+    /* Fim por tempo (so se limite passado): mais baloes vence */
     CHECK(battle_init(&b, BATTLE_BALLOON, 4, 10) == 0, "balloon tempo");
-    battle_hit(&b, 0, 1); battle_hit(&b, 2, 1); battle_hit(&b, 3, 1);
+    battle_inflate_hold(&b, 1, 1);
+    for (i = 0; i < BATTLE_INFLATE_FRAMES; i++) battle_inflate_hold(&b, 1, 1);
     for (i = 0; i < 10; i++) ev = battle_tick(&b);
     CHECK(b.over && b.winner == 1, "tempo: mais baloes vence");
 
-    /* Shine Runners */
+    /* Shine Runners original: 9 Shines, hit derruba 1, periodo
+     * 60 s e depois 30 s, menos Shines sai (empate sai junto,
+     * todos iguais ninguem sai). */
     CHECK(battle_init(&b, BATTLE_SHINE, 4, -1) == 0, "shine init");
+    CHECK(b.shines_ground == 9 &&
+          b.shine_period_left == BATTLE_SHINE_FIRST_PERIOD_FRAMES,
+          "9 shines, 1o periodo 60 s");
     CHECK(battle_shine_pickup(&b, 2) & BATTLE_EV_SHINE_PICK, "pega shine");
-    CHECK(battle_shine_pickup(&b, 0) == 0, "shine ocupado");
-    for (i = 0; i < 120; i++) battle_tick(&b);
-    CHECK(b.score[2] == 120, "tempo segurando soma");
+    CHECK(battle_shine_pickup(&b, 2) & BATTLE_EV_SHINE_PICK, "pega outro");
+    CHECK(b.score[2] == 2 && b.shines_ground == 7, "contagem de shines");
     ev = battle_hit(&b, 2, 0);
-    CHECK((ev & BATTLE_EV_SHINE_DROP) && b.shine_holder == -1, "hit derruba");
+    CHECK((ev & BATTLE_EV_SHINE_DROP) && b.score[2] == 1 &&
+          b.shines_ground == 8, "hit derruba 1 shine");
     battle_shine_pickup(&b, 0);
-    /* Acelera ate a eliminacao periodica: pior tempo (kart1 ou 3, 0)
-     * sai; portador protegido. */
+    /* Fim do periodo: kart1 e kart3 com 0 saem juntos */
     b.shine_period_left = 1;
     ev = battle_tick(&b);
-    CHECK((ev & BATTLE_EV_ELIMINATED) && !b.alive[1] && b.alive[0],
-          "eliminacao periodica do pior");
-    printf("Battle ok: baloes/inflar/eliminacao/tempo; shine pegar/derrubar/eliminar\n");
+    CHECK((ev & BATTLE_EV_ELIMINATED) && !b.alive[1] && !b.alive[3] &&
+          b.alive[0] && b.alive[2] && !b.over,
+          "eliminacao dos empatados no minimo");
+    CHECK(b.shine_period_left == BATTLE_SHINE_PERIOD_FRAMES,
+          "periodo seguinte 30 s");
+    /* Todos iguais: ninguem sai */
+    b.score[0] = b.score[2] = 1;
+    b.shine_period_left = 1;
+    ev = battle_tick(&b);
+    CHECK(!(ev & BATTLE_EV_ELIMINATED) && b.alive[0] && b.alive[2],
+          "todos iguais, ninguem sai");
+    /* Desempate final: kart0 fica com menos e sai; sobra o kart2 */
+    b.score[0] = 0; b.score[2] = 2;
+    b.shine_period_left = 1;
+    ev = battle_tick(&b);
+    CHECK((ev & BATTLE_EV_OVER) && b.over && b.winner == 2,
+          "ultimo vivo vence o shine");
+    printf("Battle ok: balao 1+4/max3, shine 9/contagem/eliminacao\n");
 }
 
 static void test_mission_progress(void)
@@ -210,8 +239,32 @@ static void test_mission_progress(void)
 
     modes_progress_init(&prog);
     CHECK(mission_unlocked(&prog, 1, 0) == 1, "primeira liberada");
-    CHECK(mission_unlocked(&prog, 1, 1) == 0, "segunda travada");
+    /* Frente 25 (original): 8 missoes da fase aberta sao livres
+     * em qualquer ordem; chefe e fase 2 travados. */
+    CHECK(mission_unlocked(&prog, 1, 1) == 1, "1-2 livre (original)");
+    CHECK(mission_unlocked(&prog, 1, 7) == 1, "1-8 livre (original)");
+    CHECK(mission_unlocked(&prog, 1, 8) == 0, "chefe 1 travado");
     CHECK(mission_unlocked(&prog, 2, 0) == 0, "nivel 2 travado");
+    {
+        ModesProgress mp;
+        modes_progress_init(&mp);
+        for (int i = 0; i < 8; i++) mp.mission_stars[0][i] = 1;
+        CHECK(mission_unlocked(&mp, 1, 8) == 1,
+              "chefe apos as 8 missoes");
+        CHECK(mission_unlocked(&mp, 2, 0) == 0,
+              "fase 2 so apos o chefe");
+        mp.mission_stars[0][8] = 1;
+        CHECK(mission_unlocked(&mp, 2, 0) == 1, "fase 2 apos chefe 1");
+        /* fase 7: 1 estrela (slot 4) em tudo das fases 1-6 */
+        for (int l = 0; l < 6; l++)
+            for (int i = 0; i < 9; i++) mp.mission_stars[l][i] = 3;
+        CHECK(mission_unlocked(&mp, 7, 0) == 0,
+              "fase 7 travada com nota A (slot 3)");
+        for (int l = 0; l < 6; l++)
+            for (int i = 0; i < 9; i++) mp.mission_stars[l][i] = 4;
+        CHECK(mission_unlocked(&mp, 7, 0) == 1,
+              "fase 7 com 1 estrela em tudo");
+    }
 
     /* Tabela exata da ROM: 1-1 = Figure-8, 5 portoes, Mario;
      * 1-2 = 15 moedas; chefe 1 = mr09 no palco de chefe 1. */
@@ -303,6 +356,31 @@ static void test_mission_progress(void)
     CHECK(mission_init(&m, 7, 8) == 0, "chefe 7 de novo");
     CHECK(mission_finish_race(&m, 1) == MISSION_SUCCESS, "chefe 7: 1o vence");
 
+    /* Frente 27: count atribuido direto pelo main (portoes/caixas
+     * do mundo) fecha no tick; kind 4 (mini-turbos) so fecha no
+     * fim das voltas; finish_race nunca deixa RUNNING. */
+    CHECK(mission_init(&m, 1, 0) == 0, "portoes direto");
+    m.count = m.def.target;
+    CHECK(mission_tick(&m) == MISSION_SUCCESS && m.grade > 0,
+          "portoes: count direto fecha no tick");
+    CHECK(mission_init(&m, 1, 7) == 0 && m.def.kind_orig == 4,
+          "drift kind4");
+    m.count = m.def.target;
+    CHECK(mission_tick(&m) == MISSION_RUNNING,
+          "kind4 nao fecha antes das voltas");
+    CHECK(mission_finish_race(&m, 1) == MISSION_SUCCESS &&
+          m.grade > 0, "kind4 fecha no fim das voltas");
+    CHECK(mission_init(&m, 1, 7) == 0, "drift kind4 sem alvo");
+    m.count = m.def.target - 1;
+    CHECK(mission_finish_race(&m, 1) == MISSION_FAILED,
+          "kind4 sem alvo falha no fim");
+    /* Kind 6 nao falha por tempo (sem countdown no original) */
+    CHECK(mission_init(&m, 7, 8) == 0 && m.def.kind_orig == 6,
+          "chefe 7 kind6");
+    m.elapsed_frames = (u32)m.def.time_limit_frames + 600;
+    CHECK(mission_tick(&m) == MISSION_RUNNING,
+          "kind6 sem timeout");
+
     /* Serializacao do progresso (buffer p/ Memory Card) */
     prog.tt_best_lap_frames[3] = 3400;
     CHECK(modes_progress_serialize(&prog, blob, sizeof(blob)) ==
@@ -345,17 +423,18 @@ static void test_shine_select_ghost_mc(void)
     CHECK(battle_init(&b, battle_kind_from_menu(1), 8, -1) == 0 &&
           b.kind == BATTLE_SHINE, "shine selecionavel inicia");
     battle_shine_pickup(&b, 3);
+    battle_shine_pickup(&b, 3);
     for (i = 0; i < 600; i++) battle_tick(&b);
     battle_standings(&b, order);
-    CHECK(order[0] == 3, "lider shine e quem segurou");
+    CHECK(order[0] == 3, "lider shine e quem tem mais");
     CHECK(battle_hud_text(&b, 3, buf, sizeof(buf)) > 0 &&
-          strstr(buf, "SHINE 0:10") != NULL, "hud shine: %s", buf);
-    CHECK(battle_init(&b, BATTLE_BALLOON, 8, 180 * 60) == 0, "balloon");
-    battle_hit(&b, 1, 0); battle_hit(&b, 1, 0);
+          strstr(buf, "SHINES 2") != NULL, "hud shine: %s", buf);
+    CHECK(battle_init(&b, BATTLE_BALLOON, 8, -1) == 0, "balloon");
+    battle_hit(&b, 1, 0);
     battle_standings(&b, order);
-    CHECK(order[7] == 1, "menos baloes por ultimo");
+    CHECK(order[7] == 1, "eliminado por ultimo");
     CHECK(battle_hud_text(&b, 0, buf, sizeof(buf)) > 0 &&
-          strstr(buf, "BALOES 3+2") != NULL, "hud balloon: %s", buf);
+          strstr(buf, "BALOES 1+4") != NULL, "hud balloon: %s", buf);
 
     /* Ghost no Memory Card: pack/unpack roundtrip + substituir */
     CHECK(ghost_mc_filename(5, name, sizeof(name)) > 0 &&

@@ -50,21 +50,35 @@ typedef struct { int cc; int mirror; } ModeClass;
 ModeClass mode_class_of(ModeCc cc);          /* mirror -> {150,1} */
 int       mode_class_valid(ModeCc cc);
 
-/* Config que o runtime usa p/ montar uma corrida de qualquer modo. */
+/* Config that o runtime uses p/ mount a race of qualquer modo. */
 typedef struct {
-    int track_id;      /* 0..31 (Battle: arena quando houver asset) */
+    int track_id;      /* 0..31 (Battle: arena when houver asset) */
     int cc;            /* 50/100/150 p/ Race.cc */
-    int mirror;        /* ver acima */
+    int mirror;        /* see above */
     int bot_count;     /* 0..7 (TT = 0, bots desligados) */
-    int items_enabled; /* 0/1 (TT = 0; VS/Battle conforme regra) */
-    int laps;          /* voltas (Battle = 0, sem voltas) */
+    int items_enabled; /* 0/1 (TT = 0; VS/Battle conforme rule) */
+    int laps;          /* laps (Battle = 0, without laps) */
 } ModeRaceConfig;
 
 /* ================= Grand Prix ================= */
-/* Pontos MKDS por posicao 1..8: 10/8/6/4/3/2/1/0. */
+/* Points MKDS by position 1..8: 10/8/6/4/3/2/1/0. */
 int gp_points_for_position(int position);
-const char *gp_cup_name(int cup);            /* 0..7, NULL fora */
-int gp_cup_track(int cup, int index);        /* track_id ou -1 */
+/* Tabela rankpoint.rpt da ROM (LookupRankPoints, decompilacao
+ * race_progress_rank.c): VS/WiFi sem equipes varia com o numero
+ * de karts (8 = tabela do GP; 7: 10/8/6/4/2/1/0; 6: 10/8/6/3/1/0;
+ * 5: 10/8/5/2/0; 4: 10/7/4/1; 3: 10/7/4; 2: 10/5; 1: 10).
+ * Conferida na ROM europeia (MainRace.carc/rankpoint.rpt, linhas
+ * 1..7) e na Mario Wiki (Mario Kart DS, secao VS). 0 fora da faixa. */
+int rank_points(int kart_count, int position);
+/* VS com equipes (mesmo arquivo, linhas 8..19): equipes
+ * equilibradas (kart_count>3 e os dois lados >1) usam a tabela
+ * ~1,5x (8 karts 4x4: 15/12/9/6/4/2/1/0); senao a tabela
+ * desequilibrada (8 karts: 15/7/2/2/1/1/0/0). team0/team1 =
+ * karts de cada equipe entre os ativos. */
+int rank_points_teams(int kart_count, int position,
+                      int team0_count, int team1_count);
+const char *gp_cup_name(int cup);            /* 0..7, NULL outside */
+int gp_cup_track(int cup, int index);        /* track_id or -1 */
 
 typedef enum { GP_TROPHY_NONE = 0, GP_TROPHY_BRONZE,
                GP_TROPHY_SILVER, GP_TROPHY_GOLD } GpTrophy;
@@ -72,31 +86,36 @@ typedef enum { GP_TROPHY_NONE = 0, GP_TROPHY_BRONZE,
 typedef struct {
     int cup;                 /* 0..7 */
     ModeClass cls;
-    int race_index;          /* 0..4 (4 = copa terminada) */
+    int race_index;          /* 0..4 (4 = cup terminada) */
     int points[MODE_KARTS];
     int wins[MODE_KARTS];
-    int position_sum[MODE_KARTS]; /* desempate fino */
+    int position_sum[MODE_KARTS]; /* historico (not e o desempate) */
+    int last_position[MODE_KARTS]; /* finish in the last race
+                                      1..8, 0 = none still */
+    int last_points[MODE_KARTS];   /* points ganhos nela */
     int score_total;         /* fase 6: score acumulado do jogador
                                 (race_score.c) p/ grade/estrelas */
     int done;
 } GpState;
 
-int  gp_init(GpState *gp, int cup, ModeCc cc);        /* 0 ok, -1 invalido */
-int  gp_current_track(const GpState *gp);             /* -1 se done */
+int  gp_init(GpState *gp, int cup, ModeCc cc);        /* 0 ok, -1 invalid */
+int  gp_current_track(const GpState *gp);             /* -1 if done */
 ModeRaceConfig gp_race_config(const GpState *gp);
 /* finish_order[pos-1] = kart_id que terminou na posicao pos.
  * Valida permutacao de 0..7. 0 ok, -1 invalido/ja done. */
 int  gp_record_race(GpState *gp, const int finish_order[MODE_KARTS]);
-/* Fase 6: idem + score da corrida do jogador (f6_gp_race_score). */
+/* Phase 6: idem + score of the race do player (f6_gp_race_score). */
 int  gp_record_race_score(GpState *gp, const int finish_order[MODE_KARTS],
                           int race_score);
-/* Grade 0..7 (E..3*) do jogador: score acumulado + pontos. */
+/* Grade 0..7 (E..3*) do player: score acumulado + pontos. */
 int  gp_grade(const GpState *gp);
-/* Classificacao acumulada: pontos desc, vitorias desc, soma de
- * posicoes asc, kart_id asc. order[0] = lider. */
+/* Classificacao acumulada, desempate ORIGINAL (SetKartCupRanks /
+ * RefreshRaceGoalSRows: chave = total*16 + humano*8 + 8-posicao
+ * da ultima corrida): pontos desc, jogador (kart 0) antes dos
+ * CPUs, melhor chegada na ultima corrida. order[0] = lider. */
 void gp_standings(const GpState *gp, int order[MODE_KARTS]);
 int  gp_rank_of(const GpState *gp, int kart);         /* 1..8 */
-GpTrophy gp_trophy(const GpState *gp, int kart);      /* so se done */
+GpTrophy gp_trophy(const GpState *gp, int kart);      /* only if done */
 /* Estrelas 0..3 (fase 6, formula exata): grade 5/6/7 = 1/2/3*.
  * Sem score alimentado (gp_record_race simples), score_total=0 e
  * o grade sai so dos pontos - alimente gp_record_race_score. */
@@ -109,16 +128,16 @@ int  gp_stars(const GpState *gp, int kart);
  * retorna mask | copas sempre abertas. */
 u32  gp_unlocked_mask_after(const GpState *gp, u32 mask);
 
-/* ================= Progresso / save (buffer puro) ================= */
+/* ================= Progress / save (buffer pure) ================= */
 /* Espelha o que o Memory Card precisa guardar dos modos; a escrita
  * fisica (libmc) e do save_mc.c. Serializacao LE fixa + checksum. */
 #define MODES_MISSION_LEVELS 7
-#define MODES_MISSIONS_PER_LEVEL 9   /* 8 missoes + chefe */
+#define MODES_MISSIONS_PER_LEVEL 9   /* 8 missions + boss */
 typedef struct {
-    u32 cups_unlocked[4];        /* por classe: 50/100/150/Mirror */
+    u32 cups_unlocked[4];        /* by class: 50/100/150/Mirror */
     u8  trophy[4][MODE_CUPS];    /* GpTrophy */
     u8  stars[4][MODE_CUPS];     /* 0..3 */
-    u32 tt_best_lap_frames[MODE_TRACKS];   /* 0 = sem recorde */
+    u32 tt_best_lap_frames[MODE_TRACKS];   /* 0 = without record */
     u32 tt_best_total_frames[MODE_TRACKS];
     u8  mission_stars[MODES_MISSION_LEVELS][MODES_MISSIONS_PER_LEVEL];
     /* nome historico: guarda grade-1 (1..6, 0=sem nota), nao
@@ -136,19 +155,25 @@ int  modes_progress_deserialize(ModesProgress *p, const u8 *buf, u32 len);
 /* ================= Time Trials + Ghost ================= */
 typedef struct {
     int track_id;
-    int laps_total;          /* normalmente 3 */
-    int lap;                 /* volta atual 1..laps_total */
+    int laps_total;          /* normally 3 */
+    int lap;                 /* lap current 1..laps_total */
     u32 lap_start_frame;
-    u32 lap_frames[8];       /* tempos por volta (max 8 voltas) */
-    u32 best_lap_frames;     /* 0 = nenhuma completa */
+    u32 lap_frames[8];       /* tempos by lap (max 8 laps) */
+    u32 best_lap_frames;     /* 0 = none complete */
     u32 total_frames;
     int finished;
+    int started;             /* ja cruzou a linha na largada
+                                (lap 0->1 do race.c: abre a volta 1,
+                                nao fecha volta nenhuma) */
 } TtState;
 
 int  tt_init(TtState *tt, int track_id, int laps);
-ModeRaceConfig tt_race_config(const TtState *tt); /* bots 0, itens 0 */
-/* Chamar quando RaceKart.lap do jogador avanca / finished. frame =
- * Race.frame. Retorna 1 se fechou volta, 2 se terminou, 0 nada. */
+ModeRaceConfig tt_race_config(const TtState *tt); /* bots 0, items 0 */
+/* Chamar quando RaceKart.lap do jogador avanca. frame = Race.frame.
+ * O 1o cruzamento (lap 0->1, logo apos o GO) so abre a volta 1 e
+ * retorna 0; os seguintes fecham voltas. Retorna 1 se fechou
+ * volta, 2 se terminou, 0 nada. (Frente 27: sem isso a "lap 1"
+ * fechava na largada com ~0,5 s e o TT terminava com 2 voltas.) */
 int  tt_on_lap_crossed(TtState *tt, u32 frame);
 /* Grava recordes no progresso. Retorna bits: 1 = melhor volta nova,
  * 2 = melhor total novo. So com tt.finished. */
@@ -165,9 +190,9 @@ int  tt_apply_records(ModesProgress *p, const TtState *tt);
 typedef struct {
     u8 *buf; u32 cap, len;
     int track_id;
-    u32 count;               /* amostras gravadas */
+    u32 count;               /* samples gravadas */
     u32 last_frame;
-    s32 last[4];             /* x,y,z,yaw da ultima amostra */
+    s32 last[4];             /* x,y,z,yaw of the last sample */
     int started, overflowed;
 } GhostWriter;
 typedef struct {
@@ -218,8 +243,8 @@ typedef struct {
     int items_enabled;
     ModeCc cc;
     VsTrackOrder track_order;
-    int race_count;          /* 1..32; 0 = serie infinita */
-    int points_enabled;      /* serie com pontos estilo GP */
+    int race_count;          /* 1..32; 0 = series infinita */
+    int points_enabled;      /* series with points estilo GP */
     int start_track;         /* 0..31 (ordered/choose) */
 } VsRules;
 typedef struct {
@@ -228,7 +253,9 @@ typedef struct {
     int current_track;
     int points[MODE_KARTS];
     int wins[MODE_KARTS];
-    u32 rng;                 /* LCG proprio (deterministico/testavel) */
+    int last_position[MODE_KARTS]; /* finish in the last race */
+    int last_points[MODE_KARTS];   /* points ganhos nela */
+    u32 rng;                 /* LCG own (deterministico/testavel) */
     int done;
 } VsState;
 
@@ -241,33 +268,46 @@ ModeRaceConfig vs_race_config(const VsState *vs);
  * mantem ate vs_choose_track). 0 ok, -1 invalido/done. */
 int  vs_record_race(VsState *vs, const int finish_order[MODE_KARTS]);
 int  vs_choose_track(VsState *vs, int track_id);
+/* Classificacao da serie: pontos (ou vitorias, se points_enabled
+ * = 0) desc, jogador antes dos CPUs, melhor chegada na ultima
+ * corrida - mesmo desempate original do GP. */
 void vs_standings(const VsState *vs, int order[MODE_KARTS]);
 
 /* ================= Battle ================= */
 typedef enum { BATTLE_BALLOON = 0, BATTLE_SHINE } BattleKind;
-#define BATTLE_BALLOONS_START 3
-#define BATTLE_BALLOONS_MAX   5   /* inflados no maximo */
+/* Regras do original (Mario Wiki + decompilacao standings_balloons.c;
+ * frente 27 corrigiu 3+2/max5 e o Shine unico por tempo):
+ * Balloon comeca com 1 inflado + 4 de reserva, maximo 3 inflados,
+ * sem relogio (race_score.c: countdown so no Shine). Shine Runners
+ * tem 9 Shines no chao; hit derruba 1; a cada periodo (60 s o 1o,
+ * depois 30 s - gShineBattleTimeLimits) quem tem menos Shines sai
+ * (empate no minimo: saem todos os empatados; todos iguais: ninguem
+ * sai), ate sobrar 1. */
+#define BATTLE_BALLOONS_START 1
+#define BATTLE_BALLOONS_MAX   3   /* inflados no maximum */
 #define BATTLE_BALLOON_STOCK  5   /* total (inflados + reserva) */
-#define BATTLE_INFLATE_FRAMES 45  /* segurar Circulo/L2 p/ +1 balao */
-#define BATTLE_SHINE_PERIOD_FRAMES (30 * 60) /* eliminacao a cada 30 s */
+#define BATTLE_INFLATE_FRAMES 45  /* segurar Circulo/L2 p/ +1 balloon */
+#define BATTLE_SHINE_TOTAL    9   /* Shines espalhados in the arena */
+#define BATTLE_SHINE_FIRST_PERIOD_FRAMES (60 * 60)
+#define BATTLE_SHINE_PERIOD_FRAMES (30 * 60) /* eliminacao a each 30 s */
 
 typedef struct {
     BattleKind kind;
-    int kart_count;              /* 2..8 (jogador + bots) */
-    int time_left_frames;        /* -1 = sem limite */
+    int kart_count;              /* 2..8 (player + bots) */
+    int time_left_frames;        /* -1 = without limit */
     int over;
-    int winner;                  /* kart_id ou -1 */
+    int winner;                  /* kart_id or -1 */
     /* Balloon */
-    int balloons[MODE_KARTS];    /* inflados agora */
+    int balloons[MODE_KARTS];    /* inflados now */
     int reserve[MODE_KARTS];     /* p/ encher (Circulo/L2) */
     int inflate_progress[MODE_KARTS];
     int score[MODE_KARTS];       /* Balloon: baloes estourados dos outros;
-                                    Shine: frames segurando (total) */
+                                    Shine: Shines com o kart agora */
     int alive[MODE_KARTS];
     /* Shine Runners */
-    int shine_holder;            /* -1 = solto no chao */
-    int shine_period_left;       /* frames ate eliminar o pior */
-    int shine_period_frames[MODE_KARTS]; /* tempo no periodo atual */
+    int shines_ground;           /* Shines soltos in the arena now */
+    int shine_period_left;       /* frames until a eliminacao */
+    int shine_periods_done;      /* periodos already fechados (1o = 60 s) */
 } BattleState;
 
 #define BATTLE_EV_HIT        0x01
@@ -284,14 +324,17 @@ int  battle_init(BattleState *b, BattleKind kind, int kart_count,
 ModeRaceConfig battle_race_config(const BattleState *b, int arena_track_id);
 /* Atingido (casco/banana/colisao - quem detecta e race.c): Balloon
  * perde 1 balao inflado; eliminado ao zerar os inflados (encher e
- * preventivo, reserva nao salva). Shine:
- * derruba o Shine se segurava. attacker pode ser -1 (ambiente). */
+ * preventivo, reserva nao salva). Shine: derruba 1 Shine p/ o chao
+ * (se tinha algum). attacker pode ser -1 (ambiente); atacante ja
+ * eliminado nao pontua. */
 int  battle_hit(BattleState *b, int victim, int attacker);
 /* Segurar Circulo/L2 (1x/frame enquanto segura; holding=0 solta e
  * zera o progresso). +1 balao a cada BATTLE_INFLATE_FRAMES se houver
  * reserva e inflados < MAX. Retorna eventos. */
 int  battle_inflate_hold(BattleState *b, int kart, int holding);
-int  battle_shine_pickup(BattleState *b, int kart); /* so se solto */
+/* Pegou um Shine do chao (proximidade quem detecta e o main, nos
+ * pontos OBJI 107 da arena). So com Shine solto e kart vivo. */
+int  battle_shine_pickup(BattleState *b, int kart);
 /* Selecao do tipo de Battle (menu): 0=Balloon, 1=Shine Runners.
  * O menu.c ainda nao tem a tela; esta API e o contrato p/ ele e
  * p/ o main: cursor 0..1 -> battle_kind_from_menu(), nome p/
@@ -301,41 +344,43 @@ BattleKind battle_kind_from_menu(int menu_index);
 const char *battle_kind_name(BattleKind kind);
 const char *battle_kind_desc(BattleKind kind);
 /* Classificacao atual (order[0]=lider): Balloon por baloes/score,
- * Shine por tempo segurando; eliminados por ultimo. */
+ * Shine por Shines com o kart; eliminados por ultimo. */
 void battle_standings(const BattleState *b, int order[MODE_KARTS]);
 /* Linha de HUD do jogador (st.extra do main), ex.:
- * "SHINE 0:42  lider kart3  elim 0:17" / "BALOES 3+2  tempo 2:59".
+ * "SHINES 3  leader kart3 (5)  elim 0:17" / "BALLOONS 1+4".
  * Retorna bytes escritos (sem o NUL). */
 int  battle_hud_text(const BattleState *b, int kart, char *buf, int cap);
-/* 1 frame: relogio, tempo do Shine, eliminacao periodica do Shine
- * (menor tempo no periodo, desempate menor kart_id; portador atual
- * nao e eliminado), fim por tempo (Balloon: mais baloes, desempate
- * score; Shine: maior tempo total). Retorna eventos. */
+/* 1 frame (so depois do GO - quem chama e o main): eliminacao
+ * periodica do Shine (menos Shines sai; todos iguais, ninguem sai;
+ * Shines do eliminado voltam p/ o chao) e fim por tempo se
+ * time_limit_frames > 0 foi passado ao init (o main passa -1: no
+ * original Balloon nao tem relogio e o Shine vive dos periodos).
+ * Retorna eventos. */
 int  battle_tick(BattleState *b);
 
 /* ================= Mission ================= */
 typedef enum {
-    MISSION_COLLECT_COINS = 0,  /* juntar N moedas */
+    MISSION_COLLECT_COINS = 0,  /* juntar N coins */
     MISSION_PASS_GATES,         /* passar N portoes numerados */
-    MISSION_FINISH_POSITION,    /* terminar em posicao <= N */
+    MISSION_FINISH_POSITION,    /* terminar in position <= N */
     MISSION_HIT_ENEMIES,        /* acertar N inimigos/karts */
     MISSION_DRIFT_COUNT,        /* N drifts/mini-turbos */
-    MISSION_COLLECT_ITEMS,      /* pegar N caixas de item */
-    MISSION_BOSS_RACE,          /* chefe: vencer corrida (pos 1) */
-    MISSION_LAP_RACE,           /* completar voltas no tempo (kind 2/10) */
+    MISSION_COLLECT_ITEMS,      /* pegar N boxes of item */
+    MISSION_BOSS_RACE,          /* boss: win race (pos 1) */
+    MISSION_LAP_RACE,           /* completar laps no time (kind 2/10) */
     MISSION_OBJECTIVE_COUNT
 } MissionObjective;
 
 typedef struct {
     int level;                  /* 1..7 */
-    int index;                  /* 0..8 (8 = chefe) */
+    int index;                  /* 0..8 (8 = boss) */
     MissionObjective objective;
     int target;                 /* N do objetivo (count limit) */
-    int time_limit_frames;      /* limite exato da ROM (frames) */
+    int time_limit_frames;      /* limit exact of the ROM (frames) */
     int track_id;               /* pista 0..31 se course_kind==0;
                                    senao 0 (usar course_kind/index) */
-    /* --- tabela exata (missionTable.mtbl + mission.mr da ROM) --- */
-    int mr_id;                  /* numero mrNN da missao (1..91) */
+    /* --- table exact (missionTable.mtbl + mission.mr of the ROM) --- */
+    int mr_id;                  /* number mrNN of the mission (1..91) */
     int kind_orig;              /* MISSION_KIND_* do original:
                                    0 portoes, 1/5 moedas, 2 voltas,
                                    3 destruir objetos, 4 mini-turbos,
@@ -343,19 +388,19 @@ typedef struct {
                                    10 voltas sem fechar */
     int course_kind;            /* 0 race(t) 1 battle(b) 2 extra(x)
                                    3 mission(m) - prefixo do conversor */
-    int course_index;           /* indice dentro do kind (t00..) */
+    int course_index;           /* index inside do kind (t00..) */
     int course_id_orig;         /* COURSE_ID_* do original */
-    int engine;                 /* 0 lento 1 medio 2 rapido */
-    int character;              /* personagem fixo (ordem do jogo) */
-    int kart;                   /* kart fixo (character*3+slot) */
-    int mirror;                 /* missao espelhada (flag 0x10) */
-    int rival_character;        /* -1 = sem segundo kart */
+    int engine;                 /* 0 slow 1 medio 2 fast */
+    int character;              /* character fixed (order do game) */
+    int kart;                   /* kart fixed (character*3+slot) */
+    int mirror;                 /* mission espelhada (flag 0x10) */
+    int rival_character;        /* -1 = without second kart */
     int rival_kart;
-    int time_score_frames;      /* tempo de referencia p/ ranking */
-    int score_weight;           /* peso do tempo na nota */
+    int time_score_frames;      /* time of referencia p/ ranking */
+    int score_weight;           /* weight do time in the note */
     int count_limit_raw;        /* mMissionRunCountLimit cru (0 = 1
                                    no GetMissionRunCountLimit) */
-    int is_boss;                /* index 8 (missao de chefe) */
+    int is_boss;                /* index 8 (mission of boss) */
     int boss_kind;              /* OBJI do chefe (501..509) ou 0;
                                    conferido nos mrNN_tool.nkm:
                                    L1 501 donketu, L2 507 iwante,
@@ -378,12 +423,12 @@ typedef enum { MISSION_RUNNING = 0, MISSION_SUCCESS,
                MISSION_FAILED } MissionStatus;
 typedef struct {
     MissionDef def;
-    int count;                  /* progresso no objetivo */
+    int count;                  /* progress no objetivo */
     u32 elapsed_frames;
     MissionStatus status;
-    int stars;                  /* grade 5/6/7 -> 1/2/3 estrelas */
-    int grade;                  /* valor 2..7: C,B,A,1*,2*,3* */
-    int score;                  /* fase 6: score exato da missao */
+    int stars;                  /* grade 5/6/7 -> 1/2/3 stars */
+    int grade;                  /* value 2..7: C,B,A,1*,2*,3* */
+    int score;                  /* phase 6: score exact of the mission */
     /* contadores do score (race_score.c); runtime alimenta */
     int item_hits_received, course_contacts, mapobj_hits, respawns;
     /* Fase 8: contagem pendente exata (mission_run_state.c,
@@ -391,7 +436,7 @@ typedef struct {
      * boss-transfer > drop > count-up; timer do chefe teresa
      * (king_teresa.prm: start 400, max 900, +10/+270). */
     int pending_count_up, pending_drop, pending_boss_transfer;
-    int boss_count;             /* moedas com o chefe (teresa) */
+    int boss_count;             /* coins with o boss (teresa) */
     int timer, timer_start, timer_max;
     int timer_count_up_add, timer_boss_transfer_add;
 } MissionState;
@@ -411,13 +456,20 @@ void mission_pending_count_up_from_boss(MissionState *m, int steps);
 void mission_pending_drop(MissionState *m, int amount);
 void mission_pending_boss_transfer(MissionState *m, int amount);
 void mission_pending_drop_on_kart_hit(MissionState *m);
-/* 1 frame: passo pendente (kinds 1/5) + estoura tempo limite
- * -> FAILED. Retorna status. */
+/* 1 frame (so depois do GO): passo pendente (kinds 1/5), sucesso
+ * dos kinds de contagem 0/3/7 quando count atinge o alvo (o main
+ * atribui count direto de portoes/caixas - frente 27: sem isso
+ * essas missoes nunca fechavam e caiam no timeout) + estoura
+ * tempo limite -> FAILED (kind 6 nao tem countdown). Kind 4
+ * (mini-turbos) NAO fecha aqui: so no fim das voltas. */
 MissionStatus mission_tick(MissionState *m);
-/* Fim de corrida p/ objetivos de posicao/chefe. Retorna status. */
+/* Fim de corrida: posicao/chefe (kind 6), voltas (kind 2) e
+ * contagem ja atingida (kind 4 e demais) fecham SUCCESS; sem o
+ * alvo, FAILED. Nunca deixa a missao em RUNNING. Retorna status. */
 MissionStatus mission_finish_race(MissionState *m, int position);
-/* Desbloqueio: (1,0) sempre; missao i>0 exige i-1 com estrela;
- * chefe exige as 8; nivel L>1 exige chefe do L-1. */
+/* Desbloqueio original (frente 25): fase aberta = 8 missoes
+ * livres em qualquer ordem, chefe apos as 8; fase seguinte apos
+ * as 9; fase 7 so com >=1 estrela nas 54 missoes das fases 1-6. */
 int  mission_unlocked(const ModesProgress *p, int level, int index);
 int  modes_progress_apply_mission(ModesProgress *p, const MissionState *m);
 

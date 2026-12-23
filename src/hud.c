@@ -20,28 +20,143 @@
 #include <gsFontM.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h> /* sqrtf: segment grosso do tracado */
 #include "mkds_ps2.h"
-#include "menu.h" /* menu_draw_loading_bg: fundo xadrez original */
+#include "minimap.h" /* front 15: two vistas no SELECT */
+#include "menu.h" /* menu_draw_loading_bg: background xadrez original */
 #ifndef MKDS_HOST_TEST
 #include "mkds_font.h"
 #endif
 #ifndef MKDS_HOST_TEST
 #include "ui_assets.h"
-static UiBundle hud_ui; static int hud_ui_tried;
-static UiBundle *hud_bundle(void){ if(!hud_ui_tried){hud_ui_tried=1; ui_assets_load_alloc(&hud_ui,"ui/hud.mk2u",1024*1024);} return ui_assets_valid(&hud_ui)?&hud_ui:NULL; }
-void hud_ui_preupload(GSGLOBAL *gs){ UiBundle *b=hud_bundle(); if(b){ ui_assets_preupload(gs,b,"item"); ui_assets_preupload(gs,b,"pos"); ui_assets_preupload(gs,b,"lap"); } }
-void hud_ui_invalidate(void){ if(hud_ui_tried) ui_assets_invalidate(&hud_ui); }
+#include "asset_stream.h"
+static UiBundle hud_ui; static int hud_ui_tried; static int hud_ui_id = -1;
+static UiBundle *hud_bundle(void){
+    if (hud_ui_id < 0) hud_ui_id = as_register("ui/hud.mk2u", AS_CAT_UI);
+    if (!hud_ui_tried) {
+        hud_ui_tried = 1;
+        as_mark_loading(hud_ui_id);
+        if (ui_assets_load_alloc(&hud_ui, "ui/hud.mk2u",
+                                 1024 * 1024) == 0)
+            as_mark_resident(hud_ui_id, hud_ui.size);
+        else
+            as_mark_failed(hud_ui_id);
+    }
+    if (ui_assets_valid(&hud_ui)) as_touch(hud_ui_id);
+    return ui_assets_valid(&hud_ui) ? &hud_ui : NULL;
+}
+/* Frente 15 (cabecinhas do minimapa): as cabecas originais ja
+ * existem nos assets -- player_m00..12 (32x32, player_character_M
+ * do Main2D) dentro do ui/char.mk2u, o bundle da selecao de
+ * personagem. O hud.mk2u da corrida NAO tem cabeca por personagem
+ * (race_s00..07 sao celulas sem a copia por personagem do DS).
+ * Entao o char.mk2u entra no bloco da corrida junto do hud:
+ * +343 KB de RAM (corrida usa ~10-13 dos 32 MB) e VRAM so das
+ * 13 cabecinhas pre-carregadas (13 x 576 B = 7,5 KB, upload lazy
+ * do resto nunca acontece). Filtro linear so neste bundle: a
+ * cabeca de 32 px desenhada a ~14 px sem bilinear vira serrilha
+ * ilegivel no CRT; o hud (caixa/LAP/posicao) segue nearest.
+ * Sem o arquivo, draw_minimap cai p/ marcador colorido. */
+static UiBundle head_ui; static int head_ui_tried; static int head_ui_id = -1;
+static UiBundle *head_bundle(void){
+    if (head_ui_id < 0) head_ui_id = as_register("ui/char.mk2u", AS_CAT_UI);
+    if (!head_ui_tried) {
+        head_ui_tried = 1;
+        as_mark_loading(head_ui_id);
+        if (ui_assets_load_alloc(&head_ui, "ui/char.mk2u",
+                                 512 * 1024) == 0) {
+            ui_assets_set_filter(&head_ui, 1);
+            as_mark_resident(head_ui_id, head_ui.size);
+        } else
+            as_mark_failed(head_ui_id);
+    }
+    if (ui_assets_valid(&head_ui)) as_touch(head_ui_id);
+    return ui_assets_valid(&head_ui) ? &head_ui : NULL;
+}
+void hud_ui_preupload(GSGLOBAL *gs){
+    UiBundle *b = hud_bundle();
+    if (b) {
+        ui_assets_preupload(gs, b, "item");
+        ui_assets_preupload(gs, b, "pos");
+        ui_assets_preupload(gs, b, "lap");
+    }
+    /* Cabecinhas sobem no load da corrida (tela de carregamento),
+     * nao no primeiro frame: SELECT nao engasga e a vista inicial
+     * ja nasce com as cabecas. */
+    UiBundle *h = head_bundle();
+    if (h) ui_assets_preupload(gs, h, "player_m");
+}
+void hud_ui_invalidate(void){
+    if (hud_ui_tried) ui_assets_invalidate(&hud_ui);
+    if (head_ui_tried) ui_assets_invalidate(&head_ui);
+}
+/* Streaming: HUD so existe na corrida; na volta ao menu libera os
+ * ~620 KB p/ os bundles de selecao (recarrega na proxima corrida). */
+void hud_ui_release(void){
+    if (ui_assets_valid(&hud_ui)) {
+        ui_assets_unload(&hud_ui);
+        hud_ui_tried = 0;
+        if (hud_ui_id >= 0) as_mark_evicted(hud_ui_id);
+    }
+    if (ui_assets_valid(&head_ui)) {
+        ui_assets_unload(&head_ui);
+        head_ui_tried = 0;
+        if (head_ui_id >= 0) as_mark_evicted(head_ui_id);
+    }
+}
+u32 hud_ui_resident_bytes(void){
+    return (ui_assets_valid(&hud_ui) ? hud_ui.size : 0) +
+           (ui_assets_valid(&head_ui) ? head_ui.size : 0);
+}
+/* Frente 1 (itens visuais na pista): icone REAL do item (o mesmo
+ * da roleta, item_* 32x32 do ui/hud.mk2u) centrado em (cx,cy) com
+ * meia-largura/altura em px de tela, p/ o billboard projetado do
+ * main.c desenhar banana/casco/bomba/etc. reconheciveis em vez de
+ * quadrado colorido liso. Reusa o bundle ja residente na corrida
+ * e os icones ja pre-carregados por hud_ui_preupload("item"):
+ * ZERO VRAM/RAM nova (upload lazy so aconteceria se a roleta
+ * ainda nao tivesse subido aquele icone -- mesma textura).
+ * Retorna 1 se desenhou; 0 = sem bundle/icone (fallback do
+ * chamador). item_id = ITEM_* de items.h (0..17). */
+int hud_draw_item_icon(GSGLOBAL *gs, int item_id, float cx, float cy,
+                       float half_w, float half_h, int z){
+    UiBundle *b = hud_bundle();
+    const char *name = ui_item_icon_name(item_id);
+    int w, h, ox, oy;
+    float sx, sy;
+    if (!b || !name || half_w <= 0.0f || half_h <= 0.0f) return 0;
+    if (ui_assets_image_info(b, name, &w, &h, &ox, &oy) != 0 ||
+        w <= 0 || h <= 0)
+        return 0;
+    sx = 2.0f * half_w / (float)w;
+    sy = 2.0f * half_h / (float)h;
+    /* ui_draw_image_xy: canto = ancora + origem*escala; ancora
+     * escolhida p/ o canto cair em (cx-half_w, cy-half_h) seja
+     * qual for a origem guardada no MK2U (icones: -16,-16). */
+    return ui_draw_image_xy(gs, b, name,
+                            cx - half_w - (float)ox * sx,
+                            cy - half_h - (float)oy * sy,
+                            sx, sy, z);
+}
 #else
 void hud_ui_preupload(GSGLOBAL *gs){(void)gs;}
 void hud_ui_invalidate(void){}
+void hud_ui_release(void){}
+u32 hud_ui_resident_bytes(void){ return 0; }
+int hud_draw_item_icon(GSGLOBAL *gs, int item_id, float cx, float cy,
+                       float half_w, float half_h, int z){
+    (void)gs; (void)item_id; (void)cx; (void)cy;
+    (void)half_w; (void)half_h; (void)z;
+    return 0;
+}
 #endif
 
 #define COL(r, g, b, a) GS_SETREG_RGBAQ((r), (g), (b), (a), 0x00)
 #define Z_HUD  65200
 #define Z_MAP  65300
 
-/* Avanco por caractere da FontM com Spacing=0.58 (ver main.c). */
-#define CHAR_W(scale) (26.0f * 0.58f * (scale)) /* avanco real da FontM */
+/* Avanco by character of the FontM with Spacing=0.58 (see main.c). */
+#define CHAR_W(scale) (26.0f * 0.58f * (scale)) /* avanco real of the FontM */
 #define CHAR_H(scale) (26.0f * (scale))
 
 static void rect(GSGLOBAL *gs, float x1, float y1, float x2, float y2, int z, u64 c)
@@ -54,7 +169,7 @@ static void frame(GSGLOBAL *gs, float x1, float y1, float x2, float y2, int z, u
     rect(gs, x1, y1, x1 + 3, y2, z, c); rect(gs, x2 - 3, y1, x2, y2, z, c);
 }
 
-/* Texto com sombra (legibilidade sobre a pista, sem sprite ainda). */
+/* Text with shadow (legibilidade about a track, without sprite still). */
 static void text(GSGLOBAL *gs, GSFONTM *font, float x, float y, float scale,
                  u64 color, const char *s)
 {
@@ -67,18 +182,18 @@ static void text(GSGLOBAL *gs, GSFONTM *font, float x, float y, float scale,
         if (font_draw(gs, FONT_LC_M, x, y, fs, Z_HUD + 2,
                       color, s) > 0 || !s[0])
             return;
-        /* Fonte NFTR nao subiu (VRAM): FontM em vez de nada. */
+        /* Font NFTR not uploaded (VRAM): FontM in time of nada. */
     }
 #endif
     gsKit_fontm_print_scaled(gs, font, x + 2, y + 2, Z_HUD + 1, scale,
                              COL(0x00, 0x00, 0x00, 0x80), s);
     gsKit_fontm_print_scaled(gs, font, x, y, Z_HUD + 2, scale, color, s);
 }
-/* Texto alinhado a direita terminando em x_right (dentro da area segura). */
+/* Text alinhado a right finishing in x_right (inside of the area safe). */
 static void text_right(GSGLOBAL *gs, GSFONTM *font, float x_right, float y,
                        float scale, u64 color, const char *s)
 {
-    /* largura visual: (n-1) avancos + celula cheia do ultimo glifo */
+    /* width visual: (n-1) avancos + celula full do last glifo */
     float n = (float)strlen(s);
     float w = n > 0 ? CHAR_W(scale) * (n - 1.0f) + 26.0f * scale : 0.0f;
 #ifndef MKDS_HOST_TEST
@@ -105,68 +220,384 @@ void scene_draw_placeholder(GSGLOBAL *gs, const MkdsRaceState *st)
     }
 }
 
-/* Minimapa vertical (referencia Figure-8): tracado REAL da pista
- * (pontos EPOI/NKM normalizados) + 8 corredores se movendo. */
+/* ---- Frente 15: minimapa de duas vistas (SELECT) ----
+ * Vista cabecinhas: tracado da pista inteira + cabeca original
+ * de cada corredor (player_m do char.mk2u) sobre ele, objetos de
+ * item no mapa e badge do item na mao do oponente -- o DS mostra
+ * o item na mao na lista de posicoes da tela de baixo; sem lista
+ * na tela unica, o badge junto a cabeca e' o equivalente.
+ * Vista tracado limpo: so tracado + xadrez de largada.
+ * SELECT alterna (borda em main.c); a troca anima em ~0,27 s:
+ * cabecinhas/itens encolhem ate sumir (stagger por posicao,
+ * lider por ultimo) ou crescem de volta com ease-out. Sem painel
+ * nem fundo nas duas vistas: so tracado com halo de contraste. */
+
+/* Personagem do menu (0..11) -> celula player_mNN (ordem DS:
+ * Mario, DK, Toad, Bowser, Peach, Wario, Yoshi, Luigi, Dry
+ * Bones, Daisy, Waluigi, R.O.B.). Mesma tabela do
+ * char_driver_index do main.c, conferida contra os icon_* do
+ * char.mk2u (icon_mario=celula 0, icon_luigi=7, icon_peach=4...). */
+#ifndef MKDS_HOST_TEST
+static const int map_head_cell[12] = {
+    0, 7, 4, 6, 2, 1, 5, 3, 9, 8, 10, 11
+};
+#endif
+/* Cor de identidade por personagem (fallback sem char.mk2u e
+ * anel do marcador): Mario, Luigi, Peach, Yoshi, Toad, DK,
+ * Wario, Bowser, Daisy, Dry Bones, Waluigi, R.O.B. */
+static const u8 map_char_col[12][3] = {
+    {0xE8,0x28,0x28},{0x28,0xB8,0x38},{0xF8,0xA8,0xC8},
+    {0x38,0xC8,0x48},{0xF0,0xF0,0xF0},{0xA8,0x68,0x38},
+    {0xF8,0xD0,0x28},{0x48,0xA8,0x38},{0xF8,0x98,0x28},
+    {0xC8,0xC8,0xC8},{0x78,0x38,0xB8},{0x98,0xA8,0xB8}
+};
+/* ITEM_* (items.h, 0..17) -> celula race_sNN do hud.mk2u: a arte
+ * pequena original da lista de posicoes do DS (16x16, feita p/
+ * ler em ~10 px; melhor que reduzir o icone 32x32 da roleta).
+ * Conferido contra RACE_S_CELL_* da decompilacao. */
+#ifndef MKDS_HOST_TEST
+static const int map_item_cell[18] = {
+    27, /* shell green */      20, /* shell red */
+    34, /* banana */           23, /* fake box */
+    17, /* mushroom */         19, /* mushroom x3 */
+    31, /* bob-omb */          32, /* shell espinhoso/azul */
+    33, /* radius */             28, /* shell green x3 */
+    35, /* banana x3 */        21, /* shell red x3 */
+    25, /* star */          24, /* mushroom golden */
+    29, /* bullet bill */      26, /* blooper */
+    30, /* boo */              22  /* box that skips (?) */
+};
+#endif
+#define MAP_CELL_ROULETTE 22 /* "?" enquanto a roulette turns (DS) */
+
+/* Retangulo of cantos cortados (background do marcador without virar
+ * block square): 3 sprites. */
+static void rounded_rect(GSGLOBAL *gs, float cx, float cy,
+                         float hw, float hh, int z, u64 c)
+{
+    float cut = hw < hh ? hw * 0.45f : hh * 0.45f;
+    if (cut > 3.0f) cut = 3.0f;
+    rect(gs, cx - hw + cut, cy - hh, cx + hw - cut, cy + hh, z, c);
+    rect(gs, cx - hw, cy - hh + cut, cx + hw, cy + hh - cut, z, c);
+}
+/* Frame fina (frame() has 3 px, grosso other p/ marcador). */
+static void frame_thin(GSGLOBAL *gs, float cx, float cy,
+                       float hw, float hh, float t, int z, u64 c)
+{
+    rect(gs, cx - hw, cy - hh, cx + hw, cy - hh + t, z, c);
+    rect(gs, cx - hw, cy + hh - t, cx + hw, cy + hh, z, c);
+    rect(gs, cx - hw, cy - hh, cx - hw + t, cy + hh, z, c);
+    rect(gs, cx + hw - t, cy - hh, cx + hw, cy + hh, z, c);
+}
+
+/* Segmento grosso do tracado: quad (2 triangulos) de meia-
+ * largura hw perpendicular ao segmento. Tres passadas (halo
+ * escuro, contorno claro, nucleo) leem sobre qualquer pista:
+ * asfalto claro, grama, neve ou ceu no canto da tela. */
+static void thick_seg(GSGLOBAL *gs, float ax, float ay,
+                      float bx, float by, float hw, int z, u64 c)
+{
+    float dx = bx - ax, dy = by - ay;
+    float len = sqrtf(dx * dx + dy * dy);
+    float px, py;
+    if (len < 0.01f) return;
+    px = -dy / len * hw; py = dx / len * hw;
+    gsKit_prim_triangle_3d(gs, ax + px, ay + py, z,
+                           ax - px, ay - py, z,
+                           bx + px, by + py, z, c);
+    gsKit_prim_triangle_3d(gs, bx + px, by + py, z,
+                           ax - px, ay - py, z,
+                           bx - px, by - py, z, c);
+}
+
+/* Icone pequeno de item (badge/objeto no mapa) centrado, altura
+ * size px (largura com PAR 1,0714 p/ nao espremer). 1=desenhou. */
+static int draw_map_item_icon(GSGLOBAL *gs, int item_id,
+                              float cx, float cy, float size, int z)
+{
+#ifndef MKDS_HOST_TEST
+    UiBundle *b = hud_bundle();
+    char nm[12];
+    if (!b || item_id < 0 || item_id >= 18 || size <= 0.0f)
+        return 0;
+    snprintf(nm, sizeof(nm), "race_s%02d", map_item_cell[item_id]);
+    /* source (-8,-8): ancora no center draws centrado */
+    if (ui_draw_image_xy(gs, b, nm, cx, cy,
+                         size * 1.0714286f / 16.0f, size / 16.0f, z))
+        return 1;
+    return hud_draw_item_icon(gs, item_id, cx, cy,
+                              size * 0.5357f, size * 0.5f, z);
+#else
+    (void)gs; (void)item_id; (void)cx; (void)cy; (void)size; (void)z;
+    return 0;
+#endif
+}
+
+/* Cabecinha de um corredor: fundo escuro translucido (separa a
+ * cabeca do tracado/pista), sprite original, anel na cor do
+ * personagem (jogador: anel branco grosso, cabeca maior).
+ * size = altura em px; scale = 0..1 da transicao. */
+static void draw_map_head(GSGLOBAL *gs, int character, int is_player,
+                          float cx, float cy, float size, int z)
+{
+    int ch = character < 0 ? 0 : character > 11 ? 11 : character;
+    float hw = size * 0.5357f + 1.5f; /* meia-largura c/ PAR */
+    float hh = size * 0.5f + 1.5f;
+    int drawn = 0;
+    /* shadow deslocada + background: contraste in qualquer background */
+    rounded_rect(gs, cx + 1.0f, cy + 1.5f, hw, hh, z,
+                 COL(0x00, 0x00, 0x00, 0x38));
+    rounded_rect(gs, cx, cy, hw, hh, z + 1,
+                 COL(0x10, 0x16, 0x24, is_player ? 0x68 : 0x58));
+#ifndef MKDS_HOST_TEST
+    {
+        UiBundle *b = head_bundle();
+        if (b) {
+            char nm[12];
+            snprintf(nm, sizeof(nm), "player_m%02d",
+                     map_head_cell[ch]);
+            /* source (-16,-16): ancora no center */
+            drawn = ui_draw_image_xy(gs, b, nm, cx, cy,
+                                     size * 1.0714286f / 32.0f,
+                                     size / 32.0f, z + 2);
+        }
+    }
+#endif
+    if (!drawn) {
+        /* Fallback sem char.mk2u: marcador na cor do personagem
+         * com faixa escura (nunca quadrado laranja generico). */
+        float fw = size * 0.40f, fh = size * 0.40f;
+        rect(gs, cx - fw, cy - fh, cx + fw, cy + fh, z + 2,
+             COL(map_char_col[ch][0], map_char_col[ch][1],
+                 map_char_col[ch][2], 0x80));
+        rect(gs, cx - fw, cy - fh, cx + fw, cy - fh * 0.35f, z + 3,
+             COL(0x18, 0x18, 0x20, 0x80));
+    }
+    if (is_player)
+        frame_thin(gs, cx, cy, hw, hh, 2.0f, z + 4,
+                   COL(0xFF, 0xFF, 0xFF, 0x80));
+    else
+        frame_thin(gs, cx, cy, hw, hh, 1.0f, z + 4,
+                   COL(map_char_col[ch][0], map_char_col[ch][1],
+                       map_char_col[ch][2], 0x70));
+}
+
+/* State of the transicao (only drawing; a vista mora in st). */
+static float map_mix = 1.0f;
+static int map_mix_frame = -1;
+
 static void draw_minimap(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st,
                          float *map_top_out)
 {
     (void)font;
-    if (st->minimap_mode == 2) {
-        /* TIME continua no lugar de sempre (acima da area do mapa),
-         * nao desce p/ cima da linha de diagnostico. */
-        *map_top_out = MKDS_SAFE_BOT - 114.0f;
-        return;
-    }
-    /* Single screen (referencia MKDSrust/Figure-8): so contorno +
-     * cabecinhas, SEM fundo nem borda, aspecto do tracado
-     * preservado, caixa max ~132x108 ancorada no canto inferior
-     * direito, opacidade ~85% (alpha 0x6C de 0x80). */
-    float scale = (st->minimap_mode == 1) ? 1.3f : 1.0f;
-    float maxw = 132.0f * scale, maxh = 108.0f * scale;
-    float aspect = st->map_aspect > 0.05f ? st->map_aspect : 0.55f;
-    float w = maxw, h = w / aspect;
-    if (h > maxh) { h = maxh; w = h * aspect; }
-    if (w < 36.0f) w = 36.0f;
-    if (h < 36.0f) h = 36.0f;
-    /* margem p/ marcadores +-5px nao vazarem da area segura */
+    /* Caixa maxima 80x108 (era 72x100): cabecinha de 14 px le
+     * sem o mapa virar painel -- 12,5% da largura, ancorado no
+     * canto inferior direito (594,420), TIME acima. */
+    float x1, y1, w, h;
     float x2 = MKDS_SAFE_RIGHT - 6.0f, y2 = MKDS_SAFE_BOT - 6.0f;
-    float x1 = x2 - w, y1 = y2 - h;
+    minimap_box(st->map_aspect, 80.0f, 108.0f, x2, y2,
+                &x1, &y1, &w, &h);
     *map_top_out = y1;
+
+    /* Transicao: delta de frames de logica desde o ultimo
+     * desenho; salto p/ tras/grande (nova corrida, pausa longa)
+     * encaixa direto na vista, sem animar do nada. */
+    {
+        int delta = st->frame - map_mix_frame;
+        if (map_mix_frame < 0 || delta < 0 || delta > 60)
+            map_mix = st->minimap_mode == MINIMAP_VIEW_TRACK
+                          ? 0.0f : 1.0f;
+        else
+            map_mix = minimap_mix_step(map_mix, st->minimap_mode,
+                                       delta);
+        map_mix_frame = st->frame;
+    }
+
     if (st->map_pts && st->map_pt_count > 2) {
-        /* Tracado grosso: linhas de 1 px somem no interlaced/CRT e
-         * somiam de vez com a equacao de alpha invertida. Desenha a
-         * linha em 3 passadas + um bloco em cada ponto EPOI. */
-        for (int pass = -1; pass <= 1; pass++)
-            for (int i = 0; i < st->map_pt_count; i++) {
-                int j = (i + 1) % st->map_pt_count;
-                gsKit_prim_line_3d(gs,
-                    x1 + st->map_pts[i*2] * w + pass,
-                    y1 + st->map_pts[i*2+1] * h, Z_MAP + 1,
-                    x1 + st->map_pts[j*2] * w + pass,
-                    y1 + st->map_pts[j*2+1] * h, Z_MAP + 1,
-                    COL(0xE8, 0xF4, 0xFF, 0x6C));
+        /* Decimacao: ponto intermediario some se o segmento
+         * projetado desde o ultimo desenhado for < 2 px; o
+         * fechamento do loop sempre sai. Segmentos guardados
+         * p/ as 3 passadas nao recomputarem projecao. */
+        static float seg[256][4];
+        int nseg = 0;
+        int a = 0;
+        for (int i = 1; i <= st->map_pt_count && nseg < 256; i++) {
+            int b = (i == st->map_pt_count) ? 0 : i;
+            float ax = x1 + st->map_pts[a*2] * w;
+            float ay = y1 + st->map_pts[a*2+1] * h;
+            float bx = x1 + st->map_pts[b*2] * w;
+            float by = y1 + st->map_pts[b*2+1] * h;
+            if (i < st->map_pt_count) {
+                float dx = bx - ax, dy = by - ay;
+                if (dx * dx + dy * dy < 9.0f) continue;
+            } else if (a == 0) {
+                break;
             }
-        for (int i = 0; i < st->map_pt_count; i++) {
-            float mx = x1 + st->map_pts[i*2] * w;
-            float my = y1 + st->map_pts[i*2+1] * h;
-            rect(gs, mx - 2, my - 2, mx + 2, my + 2, Z_MAP + 2,
-                 COL(0xFF, 0xFF, 0xFF, 0x80));
+            seg[nseg][0] = ax; seg[nseg][1] = ay;
+            seg[nseg][2] = bx; seg[nseg][3] = by;
+            nseg++;
+            a = b;
         }
-        /* START: primeiro ponto EPOI, bloco amarelo maior. */
+        /* Contraste em 3 passadas: halo escuro largo (separa de
+         * fundo claro), contorno claro (separa de fundo escuro)
+         * e nucleo cinza-azulado. Sem painel/fundo retangular. */
+        for (int i = 0; i < nseg; i++)
+            thick_seg(gs, seg[i][0], seg[i][1], seg[i][2], seg[i][3],
+                      1.8f, Z_MAP + 2, COL(0xF2, 0xF6, 0xFF, 0x78));
+        for (int i = 0; i < nseg; i++)
+            thick_seg(gs, seg[i][0], seg[i][1], seg[i][2], seg[i][3],
+                      1.1f, Z_MAP + 3, COL(0x7E, 0x92, 0xAC, 0x80));
+        /* Largada: xadrez 2x2 de 3,5 px no primeiro ponto EPOI,
+         * com contorno escuro p/ ler sobre o tracado. */
         float sx = x1 + st->map_pts[0] * w, sy = y1 + st->map_pts[1] * h;
-        rect(gs, sx - 4, sy - 4, sx + 4, sy + 4, Z_MAP + 2,
-             COL(0xFF, 0xE8, 0x40, 0x80));
+        rect(gs, sx - 4.5f, sy - 4.5f, sx + 4.5f, sy + 4.5f,
+             Z_MAP + 4, COL(0x10, 0x10, 0x14, 0x80));
+        rect(gs, sx - 3.5f, sy - 3.5f, sx, sy, Z_MAP + 5,
+             COL(0xFF, 0xFF, 0xFF, 0x80));
+        rect(gs, sx, sy, sx + 3.5f, sy + 3.5f, Z_MAP + 5,
+             COL(0xFF, 0xFF, 0xFF, 0x80));
     }
-    for (int i = 7; i >= 1; i--) {
-        float px = x1 + st->kart_x[i] * w, py = y1 + st->kart_y[i] * h;
-        rect(gs, px - 3, py - 3, px + 3, py + 3, Z_MAP + 3,
-             COL(0xFF, 0xB0, 0x30, 0x80));
+
+    if (!st->map_pts || st->map_pt_count <= 2) {
+        /* Arena/missao sem EPOI: sem tracado p/ desenhar, um
+         * contorno sutil da area (bounds) da contexto as
+         * cabecinhas e nao deixa a vista limpa vazia. */
+        frame_thin(gs, (x1 + x2) * 0.5f, (y1 + y2) * 0.5f,
+                   w * 0.5f, h * 0.5f, 2.6f, Z_MAP + 1,
+                   COL(0x08, 0x0E, 0x1C, 0x40));
+        frame_thin(gs, (x1 + x2) * 0.5f, (y1 + y2) * 0.5f,
+                   w * 0.5f, h * 0.5f, 1.4f, Z_MAP + 2,
+                   COL(0xF2, 0xF6, 0xFF, 0x60));
     }
-    float px = x1 + st->kart_x[0] * w, py = y1 + st->kart_y[0] * h;
-    rect(gs, px - 5, py - 5, px + 5, py + 5, Z_MAP + 4,
-         COL(0xFF, 0x30, 0x30, 0x80));
-    frame(gs, px - 5, py - 5, px + 5, py + 5, Z_MAP + 5,
-          COL(0xFF, 0xFF, 0xFF, 0x80));
+
+    if (map_mix <= 0.001f) return; /* tracado clean assentado */
+
+    /* Objetos de item no mapa (embaixo das cabecas), como as
+     * celulas de item da tela de baixo do DS. Ameaca ao jogador
+     * (casco mirando/chegando) ganha anel pulsante discreto --
+     * e' o aviso de "item coming from behind" do original. */
+    {
+        float iscale = minimap_marker_scale(map_mix, 1);
+        int n = st->map_item_count;
+        if (n > 16) n = 16;
+        for (int i = 0; i < n; i++) {
+            float px = x1 + minimap_clamp_uv(st->map_items[i].x) * w;
+            float py = y1 + minimap_clamp_uv(st->map_items[i].y) * h;
+            float size = (st->map_items[i].threat ? 12.0f : 10.0f) *
+                         (0.35f + 0.65f * iscale);
+            if (st->map_items[i].threat) {
+                float ph = (float)(st->frame % 36) / 36.0f;
+                float r = size * 0.62f + ph * 4.0f;
+                int alpha = (int)(0x68 * (1.0f - ph));
+                frame_thin(gs, px, py, r * 1.0714f, r, 1.5f,
+                           Z_MAP + 6,
+                           COL(0xFF, 0x40, 0x30, alpha));
+            }
+            rounded_rect(gs, px, py, size * 0.58f, size * 0.54f,
+                         Z_MAP + 7, COL(0x10, 0x16, 0x24, 0x50));
+            if (!draw_map_item_icon(gs, st->map_items[i].item_id,
+                                    px, py, size, Z_MAP + 8)) {
+                float fw = size * 0.32f;
+                rect(gs, px - fw, py - fw, px + fw, py + fw,
+                     Z_MAP + 8, COL(0xFF, 0xD0, 0x40, 0x80));
+            }
+        }
+    }
+
+    /* Cabecinhas: bots do ultimo p/ o lider (lider por cima dos
+     * bots), jogador por ultimo e maior. So corredores ativos
+     * (TT/missao nao mostram fantasma parado no grid). */
+    {
+        int active = st->active_karts;
+        if (active < 1) active = 8; /* state old without o field */
+        if (active > 8) active = 8;
+        /* Ordem de desenho: ultimo colocado primeiro, lider por
+         * cima dos bots (rank invalido/empate nao some ninguem). */
+        int order[7], no = 0;
+        for (int i = 1; i < active; i++) order[no++] = i;
+        for (int i = 1; i < no; i++) {
+            int v = order[i], j = i - 1;
+            int rv = st->kart_rank[v] >= 1 && st->kart_rank[v] <= 8
+                         ? st->kart_rank[v] : 0;
+            while (j >= 0) {
+                int rj = st->kart_rank[order[j]] >= 1 &&
+                                 st->kart_rank[order[j]] <= 8
+                             ? st->kart_rank[order[j]] : 0;
+                if (rj >= rv) break;
+                order[j + 1] = order[j]; j--;
+            }
+            order[j + 1] = v;
+        }
+        for (int oi = 0; oi < no; oi++) {
+            int i = order[oi];
+            int rank = st->kart_rank[i] >= 1 && st->kart_rank[i] <= 8
+                           ? st->kart_rank[i] : 8;
+            {
+                float px, py, sc, size;
+                sc = minimap_marker_scale(map_mix, rank);
+                if (sc <= 0.01f) continue;
+                px = x1 + minimap_clamp_uv(st->kart_x[i]) * w;
+                py = y1 + minimap_clamp_uv(st->kart_y[i]) * h;
+                if (px > MKDS_SAFE_RIGHT - 10.0f)
+                    px = MKDS_SAFE_RIGHT - 10.0f;
+                if (py > MKDS_SAFE_BOT - 10.0f)
+                    py = MKDS_SAFE_BOT - 10.0f;
+                size = 14.0f * (0.35f + 0.65f * sc);
+                /* z abaixo do veu da pausa (65330); ordem de
+                 * desenho decide entre bots (ZTST GEQUAL) */
+                draw_map_head(gs, st->kart_char[i], 0, px, py, size,
+                              Z_MAP + 12);
+                /* Badge do item na mao/efeito ativo (ou "?" da
+                 * roleta), canto inferior direito da cabeca. */
+                if (st->kart_held[i] >= 0 || st->kart_held[i] == -2) {
+                    float bx = px + size * 0.46f;
+                    float by = py + size * 0.46f;
+                    float bs = 9.5f * (0.35f + 0.65f * sc);
+                    int z = Z_MAP + 18;
+                    rounded_rect(gs, bx, by, bs * 0.58f, bs * 0.54f,
+                                 z, COL(0x10, 0x16, 0x24, 0x70));
+                    if (st->kart_held[i] == -2) {
+#ifndef MKDS_HOST_TEST
+                        UiBundle *b = hud_bundle();
+                        char nm[12];
+                        snprintf(nm, sizeof(nm), "race_s%02d",
+                                 MAP_CELL_ROULETTE);
+                        if (!b || !ui_draw_image_xy(
+                                gs, b, nm, bx, by,
+                                bs * 1.0714286f / 16.0f, bs / 16.0f,
+                                z + 1))
+#endif
+                            rect(gs, bx - 1.5f, by - 1.5f,
+                                 bx + 1.5f, by + 1.5f, z + 1,
+                                 COL(0xFF, 0xFF, 0xFF, 0x80));
+                    } else if (!draw_map_item_icon(
+                                   gs, st->kart_held[i], bx, by, bs,
+                                   z + 1)) {
+                        rect(gs, bx - 2.0f, by - 2.0f,
+                             bx + 2.0f, by + 2.0f, z + 1,
+                             COL(0xFF, 0xD0, 0x40, 0x80));
+                    }
+                }
+            }
+        }
+        /* Player: larger, anel white, always by cima. */
+        {
+            float sc = minimap_marker_scale(
+                map_mix, st->kart_rank[0] >= 1 && st->kart_rank[0] <= 8
+                             ? st->kart_rank[0] : 1);
+            if (sc > 0.01f) {
+                float px = x1 + minimap_clamp_uv(st->kart_x[0]) * w;
+                float py = y1 + minimap_clamp_uv(st->kart_y[0]) * h;
+                if (px > MKDS_SAFE_RIGHT - 11.0f)
+                    px = MKDS_SAFE_RIGHT - 11.0f;
+                if (py > MKDS_SAFE_BOT - 11.0f)
+                    py = MKDS_SAFE_BOT - 11.0f;
+                draw_map_head(gs, st->kart_char[0], 1, px, py,
+                              16.5f * (0.35f + 0.65f * sc),
+                              Z_MAP + 21);
+            }
+        }
+    }
 }
 
 void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
@@ -174,7 +605,7 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
     char buf[64];
     int total_ms = (int)((st->frame * 1000) / MKDS_FPS);
 
-    /* Caixa de item ORIGINAL (moldura+icone+roleta da ROM). */
+    /* Box of item ORIGINAL (frame+icon+roulette of the ROM). */
     float ib = 60.0f;
     int item_drawn = 0;
 #ifndef MKDS_HOST_TEST
@@ -191,7 +622,7 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
                 item_drawn = ui_draw_item_box(
                     gs, b, MKDS_SAFE_LEFT + 6.0f,
                     MKDS_SAFE_TOP + 6.0f, 1.8f, Z_HUD,
-                    st->item_id ? st->item_id : 19);
+                    st->item_id /* 0=shell green, 19=none */);
         }
     }
 #endif
@@ -214,7 +645,7 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
         }
     }
 
-    /* LAP: topo direito (referencia Figure-8). */
+    /* LAP: top direito (referencia Figure-8). */
     int lap_drawn = 0;
 #ifndef MKDS_HOST_TEST
     {
@@ -250,7 +681,7 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
                    COL(0xFF, 0x70, 0x30, 0x80), buf);
     }
 
-    /* Minimapa vertical inferior direito; TIME logo acima dele. */
+    /* Minimap vertical inferior direito; TIME soon above dele. */
     float map_top;
     draw_minimap(gs, font, st, &map_top);
     snprintf(buf, sizeof(buf), "TIME %d:%02d:%03d",
@@ -259,7 +690,7 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
                0.66f,
                COL(0xFF, 0xFF, 0xFF, 0x80), buf);
 
-    /* Posicao grande: inferior esquerdo ("2nd" na referencia). */
+    /* Position large: inferior esquerdo ("2nd" in the referencia). */
     static const char *suffix[8] = {"1st","2nd","3rd","4th",
                                     "5th","6th","7th","8th"};
     int pos = st->position;
@@ -291,7 +722,8 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
              COL(pos_col[pos-1][0], pos_col[pos-1][1],
                  pos_col[pos-1][2], 0x80), suffix[pos - 1]);
     if (st->extra[0])
-        text(gs, font, MKDS_SAFE_LEFT, MKDS_SAFE_TOP + 72.0f, 0.62f,
+        /* Below of the box of item (ends y96), without sobrepor. */
+        text(gs, font, MKDS_SAFE_LEFT, MKDS_SAFE_TOP + 80.0f, 0.62f,
              COL(0xFF, 0xFF, 0xFF, 0x80), st->extra);
 
     /* Diagnostico de audio (fase 3.2): so aparece se o audio NAO
@@ -300,7 +732,7 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
     if (st->status[0]) {
         /* Caixa propria no rodape central, texto truncado: nao
          * sobrepoe posicao (esq.) nem TIME/minimapa (dir.). */
-        char diag[39]; /* truncado: nunca vira barra larga */
+        char diag[39]; /* truncado: never vira barra larga */
         snprintf(diag, sizeof(diag), "%.38s", st->status);
         float dw = CHAR_W(0.46f) * (float)strlen(diag) + 16.0f;
         float dx = 320.0f - dw / 2.0f;
@@ -311,19 +743,16 @@ void hud_draw(GSGLOBAL *gs, GSFONTM *font, const MkdsRaceState *st)
         text(gs, font, dx + 8.0f, MKDS_SAFE_BOT - 21.0f, 0.46f,
              COL(0xFF, 0xC0, 0x80, 0x80), diag);
     }
-    if (st->boosting)
-        text(gs, font, MKDS_SAFE_LEFT, MKDS_SAFE_BOT - 78.0f, 0.7f,
-             COL(0x40, 0xE8, 0xFF, 0x80), "MINI-TURBO!");
-    else if (st->drifting)
-        text(gs, font, MKDS_SAFE_LEFT, MKDS_SAFE_BOT - 78.0f, 0.7f,
-             COL(0xFF, 0xFF, 0xFF, 0x80), "DRIFT");
+    /* Phase 19: to the side of the position large (x38..115, y343..420),
+     * not about ela. */
+    /* ADRIANO: without text MINI-TURBO/DRIFT in the screen; foguinho in the wheels basta. */
     if (st->countdown > 0) {
         snprintf(buf, sizeof(buf), "%d", (st->countdown + 59) / 60);
         text(gs, font, 300.0f, 190.0f, 2.6f, COL(0xFF, 0xE8, 0x60, 0x80), buf);
     } else if (st->finished) {
         text(gs, font, 190.0f, 180.0f, 1.6f, COL(0xFF, 0xE8, 0x60, 0x80),
              "FINISH!");
-        snprintf(buf, sizeof(buf), "posicao %d  tempo %d:%02d:%03d",
+        snprintf(buf, sizeof(buf), "position %d  time %d:%02d:%03d",
                  st->position, total_ms / 60000,
                  (total_ms / 1000) % 60, total_ms % 1000);
         text(gs, font, 150.0f, 235.0f, 0.8f, COL(0xFF, 0xFF, 0xFF, 0x80), buf);
@@ -342,26 +771,26 @@ void hud_draw_no_assets(GSGLOBAL *gs, GSFONTM *font, const char *report,
     frame(gs, 48, 24, 592, 424, Z_HUD, COL(0xC8, 0xE8, 0xFF, 0x80));
     float y = 38.0f;
     text(gs, font, 64, y, 0.85f, COL(0xFF, 0xE8, 0x60, 0x80),
-         "MKDS-PS2: faltam os assets"); y += 32;
+         "MKDS-PS2: assets missing"); y += 32;
     char buf[96];
     snprintf(buf, sizeof(buf), "track %s  kart %s  race %s",
-             have_track ? "OK" : "FALTA", have_kart ? "OK" : "FALTA",
-             have_race ? "OK" : "FALTA");
+             have_track ? "OK" : "MISSING", have_kart ? "OK" : "MISSING",
+             have_race ? "OK" : "MISSING");
     text(gs, font, 64, y, 0.55f, COL(0xFF, 0xFF, 0xFF, 0x80), buf);
     y += 24;
     text(gs, font, 64, y, 0.5f, COL(0xFF, 0xFF, 0xFF, 0x80),
-         "Gere no PC (gerar_assets.bat, da sua ROM) e copie"); y += 20;
+         "Generate on PC (generate_assets.bat, from your ROM) and copy"); y += 20;
     text(gs, font, 64, y, 0.5f, COL(0xFF, 0xFF, 0xFF, 0x80),
-         "os 5 arquivos p/ MKDSPS2/assets/ na raiz do HD."); y += 20;
+         "the 5 files to MKDSPS2/assets/ at the HDD root."); y += 20;
     text(gs, font, 64, y, 0.5f, COL(0xFF, 0xFF, 0xFF, 0x80),
-         "PCSX2: assets ao lado do ELF + Host filesystem."); y += 26;
+         "PCSX2: assets next to the ELF + Host filesystem."); y += 26;
     const char *p = report;
     for (int line = 0; line < 16 && p && *p && y < 408.0f; line++) {
         char lbuf[64];
         int n = 0;
         while (p[n] && p[n] != '\n' && n < 62) n++;
         memcpy(lbuf, p, n); lbuf[n] = 0;
-        /* pula o resto da linha longa sem desenhar fora da caixa */
+        /* skips o resto of the line longa without draw outside of the box */
         while (p[n] && p[n] != '\n') n++;
         text(gs, font, 64, y, 0.4f, COL(0xB8, 0xE8, 0xB8, 0x80), lbuf);
         y += 15;
@@ -400,13 +829,13 @@ void hud_draw_menu(GSGLOBAL *gs, GSFONTM *font, int cc, int audio_state,
     snprintf(buf, sizeof(buf), "Figure-8 Circuit   <%dcc>", cc);
     text(gs, font, 150, 205, 1.0f, COL(0xFF, 0xFF, 0xFF, 0x80), buf);
     text(gs, font, 118, 252, 0.72f, COL(0xB8, 0xE8, 0xFF, 0x80),
-         "Esquerda/Direita: cilindrada");
+         "Left/Right: engine class");
     text(gs, font, 168, 292, 0.9f, COL(0xFF, 0xE8, 0x60, 0x80),
-         "START ou X: correr");
+         "START or X: race");
     text(gs, font, 92, 352, 0.58f, COL(0xFF, 0xFF, 0xFF, 0x80),
-         "X acelera  Quadrado freia  R1 drift  L1 item");
+         "X accel.  Square brake  R1 drift  L1 item");
     text(gs, font, 150, 380, 0.58f, COL(0xFF, 0xFF, 0xFF, 0x80),
-         "SELECT minimapa  START reinicia");
+         "SELECT minimap  START pause");
     /* Diagnostico do audio (fase 3.2): a linha diz a etapa exata e
      * o codigo de retorno, p/ fotografar se ficar mudo. Verde =
      * pronto (um bip confirma no menu; a musica entra ao largar). */

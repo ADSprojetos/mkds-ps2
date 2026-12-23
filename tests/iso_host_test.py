@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# iso_host_test.py - MKDS-PS2: testa tools/empacotar_iso.py relendo
+# iso_host_test.py - MKDS-PS2: testa tools/package_iso.py relendo
 # a ISO com um leitor ISO9660/Joliet independente (nao reusa o
 # escritor) e conferindo estrutura, nomes, tamanhos e conteudo
 # (sha256) de cada arquivo, nas duas arvores.
@@ -20,7 +20,7 @@ from pathlib import Path
 
 SECTOR = 2048
 PROJ = Path(__file__).resolve().parent.parent
-EMPACOTADOR = PROJ / 'tools' / 'empacotar_iso.py'
+EMPACOTADOR = PROJ / 'tools' / 'package_iso.py'
 EXCLUIR = {'relatorio.json', 'relatorio.md',
            'cross_course.mk2m', 'ui_manifest.json'}  # fase 15D
 
@@ -243,7 +243,7 @@ def teste_sintetico(tmp):
     print('nome longo demais recusado OK')
     # assets inexistentes: erro claro, sem ISO
     r = rodar_empacotador(tmp / 'nada', elf, iso)
-    assert r.returncode != 0 and 'gerar_assets' in r.stdout, r.stdout
+    assert r.returncode != 0 and 'generate_assets' in r.stdout, r.stdout
     print('assets ausentes recusado OK')
 
 

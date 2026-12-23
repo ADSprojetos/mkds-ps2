@@ -10,16 +10,23 @@
 
 enum { FONT_MARIO = 0, FONT_LC_M = 1, FONT_LC_S = 2, FONT_COUNT = 3 };
 
-/* Carrega font.mk2f sob demanda (1x). 1 se disponivel. */
+/* Loads font.mk2f sob demanda (1x). 1 if disponivel. */
 int font_available(void);
-/* Valida MK2F ja em RAM (host test). */
+/* Se a 1a tentativa foi antes da montagem USB (mass: ausente),
+ * permite tentar de novo depois dela; sem isto a fonte original
+ * ficava ausente a sessao inteira. No-op se ja carregou. */
+void font_retry_reset(void);
+/* Valid MK2F already in RAM (host test). */
 int font_load_mem(const void *buf, u32 size);
-void font_invalidate(void);   /* apos gsKit_vram_clear: re-upload lazy */
+void font_invalidate(void);   /* after gsKit_vram_clear: re-upload lazy */
+/* Sobe o atlas da fonte do menu ja na tela de loading (fps30):
+ * o upload de 128 KB nao cai no 1o frame da selecao. */
+void font_preupload(GSGLOBAL *gs);
 
-/* Glifo de um codigo Latin-1/Unicode: indice ou -1; metricas DS px. */
+/* Glifo of a code Latin-1/Unicode: index or -1; metricas DS px. */
 int font_glyph(int font, int code, int *left, int *width, int *advance);
 int font_cell_h(int font);
-/* Largura do texto em px DS (soma dos advances originais). */
+/* Width do text in px DS (sum of the advances originais). */
 float font_text_width(int font, const char *s);
 /* Converte cor RGBAQ de framebuffer (RGB 0..255, alpha 0..128)
  * p/ o tint do sprite da fonte: a CLUT do atlas e branca 255 e o
@@ -35,6 +42,12 @@ u64 font_tint_gs(u64 color);
  * dinamico saia fantasma (video fase 15: stats/nomes/rodape
  * invisiveis). Correto: indice/15 -> alpha 0..128. Pura. */
 int font_clut_alpha(int index);
+/* Entrada CLUT (RGBA LE, alpha 0..128) p/ indice do atlas, por
+ * fonte (frente 20): marioFont nivel 1 (indice 5) = preenchimento
+ * branco opaco, nivel 2 (indice 10) = contorno preto opaco --
+ * como a paleta colorBase+nivel do NNS G2d original; LC nivel 1
+ * (indice 15) = branco opaco. Pura, p/ host test. */
+u32 font_clut_entry(int font, int index);
 /* Desenha (x,y = topo) com escala; cor GS RGBAQ. Retorna largura
  * desenhada em px de tela, 0 se sem asset (fallback do chamador). */
 float font_draw(GSGLOBAL *gs, int font, float x, float y, float scale,
@@ -59,7 +72,7 @@ typedef struct {
     const char *text_utf16;
 } FontLabelInfo;
 int font_label_ex(const char *file, int idx, FontLabelInfo *out);
-/* Quantos rotulos BNLL o arquivo tem no font.mk2f (0 = ausente). */
+/* Quantos labels BNLL o file has no font.mk2f (0 = absent). */
 int font_label_count(const char *file);
 
 #endif

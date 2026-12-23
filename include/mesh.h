@@ -76,11 +76,11 @@
 #define MESH_MAGIC   0x314D4B4Du /* 'MKM1' */
 #define MESH_VERSION 1
 
-#define MESH_RANGE_ALPHA    0x0001 /* blending; desenhar por ultimo   */
-#define MESH_RANGE_NO_CULL  0x0002 /* dupla face (cercas, bandeiras)  */
-#define MESH_RANGE_CUTOUT   0x0004 /* alpha test (arvores): ver nota  */
-#define MESH_RANGE_CLAMP_S  0x0008 /* wrap DS sem repeat em S: clamp  */
-#define MESH_RANGE_CLAMP_T  0x0010 /* wrap DS sem repeat em T: clamp  */
+#define MESH_RANGE_ALPHA    0x0001 /* blending; draw by last   */
+#define MESH_RANGE_NO_CULL  0x0002 /* double face (cercas, bandeiras)  */
+#define MESH_RANGE_CUTOUT   0x0004 /* alpha test (trees): see note  */
+#define MESH_RANGE_CLAMP_S  0x0008 /* wrap DS without repeat in S: clamp  */
+#define MESH_RANGE_CLAMP_T  0x0010 /* wrap DS without repeat in T: clamp  */
 
 typedef struct {
     s16 x, y, z;
@@ -129,12 +129,12 @@ typedef struct { float m[3][4]; } MeshMat34;
  * (3 e 15 aparecem fora da corrida). Por isso os defaults zero dos
  * campos novos abaixo ja sao a verdade da ROM. */
 typedef struct {
-    u8 lights;                 /* mascara de luzes DS (poly_attr bits0-3) */
+    u8 lights;                 /* mask of luzes DS (poly_attr bits0-3) */
     u8 fog;                    /* poly_attr bit15 (flag do material) */
     u8 poly_mode;              /* 0 modulation, 1 decal, 2 toon, 3 shadow
                                   (na ROM so existe 0; 1/2/3 caem em
                                   modulation -- ver censo acima) */
-    u8 has_uv_anim;            /* uv_mat valido neste frame */
+    u8 has_uv_anim;            /* uv_mat valid in this frame */
     u8 has_col_anim;           /* diffuse/ambient/specular/emission
                                   animados (NSBMA) validos neste frame */
     u8 shininess;              /* SPEC_EMI bit15: 1 = specular passa pela
@@ -167,13 +167,13 @@ typedef struct {
  * MapObj/item/efeito: flag original, salvo objetos especificos que o
  * original desliga (balao, modelos de missao, espinhoso) -- quem desenha
  * usa MESH_FOG_FORCE_OFF nesses casos. */
-#define MESH_FOG_MATERIAL  0   /* usa MeshRangeEx.fog (default, memset) */
+#define MESH_FOG_MATERIAL  0   /* uses MeshRangeEx.fog (default, memset) */
 #define MESH_FOG_FORCE_ON  1
 #define MESH_FOG_FORCE_OFF 2
 
 typedef struct {
     int course_id;             /* COURSE_ID original (race_setup_block.h) */
-    int phase;                 /* 0 init, 1 fade ativo, 2 pos-fade */
+    int phase;                 /* 0 init, 1 fade active, 2 pos-fade */
 } MeshFogForce;
 /* Init tambem espelha o estado dentro de mesh.c (p/ scene.c aplicar o
  * forcamento do course_V/kart sem o chamador trocar o env no meio do
@@ -182,15 +182,15 @@ void mesh_fog_force_init(MeshFogForce *ff, int course_id);
 /* Legado fase 7: so troca a fase do forcamento (nao mexe nos
  * parametros do fade). P/ o fade de verdade use mesh_fade_fog_start. */
 void mesh_fog_force_set_fade(MeshFogForce *ff, int fade_active);
-/* MESH_FOG_* p/ course_model (is_v=0) ou course_model_V (is_v=1). */
+/* MESH_FOG_* p/ course_model (is_v=0) or course_model_V (is_v=1). */
 int mesh_fog_force_course(const MeshFogForce *ff, int is_v);
-/* MESH_FOG_* p/ kart+personagem (modelos 0/1/2 do SetKartModelsFogEnable). */
+/* MESH_FOG_* p/ kart+character (models 0/1/2 do SetKartModelsFogEnable). */
 int mesh_fog_force_kart(const MeshFogForce *ff);
 /* Idem, do estado espelhado (init + fade). Sem init previo devolvem
  * MESH_FOG_MATERIAL (preview/menu nao herdam forcamento de corrida). */
 int mesh_fog_force_current_course(int is_v);
 int mesh_fog_force_current_kart(void);
-/* Fog force do env corrente (scene.c troca/restaura por modelo). */
+/* Fog force do env corrente (scene.c troca/restaura by model). */
 int mesh_env_fog_force(void);
 void mesh_env_set_fog_force(int force);
 
@@ -211,6 +211,11 @@ void mesh_env_set_fog_force(int force);
 void mesh_fade_fog_start(void);
 void mesh_fade_fog_tick(void);
 int mesh_fade_fog_active(void);
+/* Nivel corrente do fade 0..72 (72 = escurecimento cheio do
+ * raio, 0 = sem fade). O main usa p/ escurecer a cor de clear
+ * junto: clear azul fixo atras da pista fogada translucida era
+ * o artefato azul do raio. */
+int mesh_fade_fog_level(void);
 
 /* Ambiente DS (fase 6; fase 7 frente C): luzes + fog da pista.
  * mesh_set_env(NULL) desliga. Direcao = vetor da luz GX (direcao DA luz;
@@ -247,13 +252,21 @@ typedef struct {
     u8 fog_color[3];           /* 0..128 */
     u8 fog_alpha;              /* 0..31 */
     int fog_force;             /* MESH_FOG_* (0 = flag do material) */
-    u8 shininess_table[128];   /* 0..255; zerada = MKDS (ver acima) */
-    float alpha_scale;         /* fase 9: 0 = 1; Teresa alpha/31 */
+    u8 shininess_table[128];   /* 0..255; zerada = MKDS (see above) */
+    float alpha_scale;         /* phase 9: 0 = 1; Teresa alpha/31 */
+    u8 tint[3];                /* frente 17: modulacao RGB do vertice
+                                  (128 = neutro, 0/0/0 = neutro);
+                                  estrela arco-iris no kart/piloto */
 } MeshEnv;
 void mesh_set_env(const MeshEnv *env);
 /* Fase 17: alpha_scale do env corrente sem trocar o resto
  * (MapObj com alpha proprio: teresa/basabasa/itembox). 0 = 1. */
 void mesh_env_set_alpha_scale(float scale);
+/* Frente 17: tinte do env corrente sem trocar o resto (128 =
+ * neutro por canal; 0/0/0 volta ao neutro). Quem chama restaura
+ * depois do desenho tingido: mesh_set_env com env zerado tambem
+ * limpa, pois copia a struct inteira. */
+void mesh_env_set_tint(int r, int g, int b);
 
 /* Densidade de fog GX 0..127 p/ profundidade de view z (unidades de
  * mundo), com interpolacao entre entradas da tabela. Exposta p/ teste. */
@@ -284,12 +297,12 @@ typedef struct {
     const MeshVertex *vertices;
     const u16 *indices;
     const MeshRange *ranges;
-    const MeshRangeEx *range_ex; /* paralelo a ranges ou NULL */
-    const s8 *normals;         /* 3 s8 por vertice (-127..127) ou NULL */
-    const u8 *vert_nodes;      /* no+1 por vertice (animacao) ou NULL */
-    const MeshMat34 *node_mats;/* deltas por no deste frame ou NULL */
+    const MeshRangeEx *range_ex; /* paralelo a ranges or NULL */
+    const s8 *normals;         /* 3 s8 by vertex (-127..127) or NULL */
+    const u8 *vert_nodes;      /* no+1 by vertex (animacao) or NULL */
+    const MeshMat34 *node_mats;/* deltas by no deste frame or NULL */
     int node_count;
-    const MeshChunk *chunks;   /* NULL = 1 chunk implicito por range */
+    const MeshChunk *chunks;   /* NULL = 1 chunk implicito by range */
     u32 vertex_count;
     u32 index_count;
     u32 range_count;
@@ -304,15 +317,15 @@ typedef struct {
                                   cache escreve/copia) */
 } Mesh;
 
-/* Valida e aponta Mesh para dentro de buf (sem copiar). 0 = ok. */
+/* Valid e aponta Mesh for inside of buf (without copy). 0 = ok. */
 int mesh_load(Mesh *out, const void *buf, u32 size);
 
 /* ================= camera ============================================ */
 typedef struct {
     float pos[3];
-    float right[3], up[3], fwd[3]; /* base ortonormal, fwd = p/ frente */
-    float fov_y_deg;                /* MKDS usa ~ FOV vertical generoso */
-    float near_z, far_z;            /* unidades de mundo, near >= 0.5   */
+    float right[3], up[3], fwd[3]; /* base ortonormal, fwd = p/ front */
+    float fov_y_deg;                /* MKDS uses ~ FOV vertical generoso */
+    float near_z, far_z;            /* units of world, near >= 0.5   */
     int width, height;              /* 640x448                          */
     float center_x, center_y;       /* ponto principal em px; 0 = centro
                                        da tela (preview desloca p/ o
@@ -325,6 +338,15 @@ typedef struct {
 
 /* Camera atras do kart: yaw em radianos (0 = kart olhando p/ -Z,
  * positivo gira p/ esquerda/CCW visto de cima, convencao DS). */
+/* Fase 19B: aspecto. O framebuffer 640x448 e' exibido em 4:3
+ * (PAR do pixel = (4/3)/(640/448) = 0,9333); com focal unico
+ * (pixel quadrado) o mundo aparecia espremido 6,7% na
+ * horizontal e o FOV-X ficava maior que o do DS (256x192 4:3,
+ * half-fov-y 0x157c). focal_x = focal_y*(W/H)/(4/3) restaura
+ * o aspecto fisico e o FOV-X original: tan(fov_x/2) =
+ * tan(fov_y/2)*4/3. Vale p/ qualquer W (512x448 incluso). */
+float mesh_focal_y(const MeshCamera *cam);
+float mesh_focal_x(const MeshCamera *cam);
 void mesh_camera_behind(MeshCamera *cam, const float kart_pos[3],
                         float kart_yaw, float dist, float height,
                         float look_ahead, float look_height);
@@ -339,27 +361,36 @@ void mesh_camera_behind_eye(MeshCamera *cam, const float kart_pos[3],
 
 void mesh_mat_identity(MeshMat34 *out);
 void mesh_mat_yaw_pos(MeshMat34 *out, float yaw, const float pos[3]);
+/* Frente 41: matriz a partir das linhas de orientacao do kart
+ * (row0 = lado/esquerda local +X, row1 = up local +Y, row2 =
+ * frente local +Z do modelo convertido). As linhas viram as
+ * COLUNAS da matriz: no plano, row=( (-cos,0,sin), (0,1,0),
+ * (-sin,0,-cos) ) reproduz mesh_mat_yaw_pos(pi-yaw) exatamente;
+ * em rampa/banking o up inclinado (pitch/roll do terreno) entra
+ * junto, como a mDrawMatrix do original (tilt x heading). */
+void mesh_mat_rows_pos(MeshMat34 *out, const float row[3][3],
+                       const float pos[3]);
 
-/* ================= desenho =========================================== */
+/* ================= drawing =========================================== */
 typedef struct {
     u32 tris_in;
-    u32 tris_frustum_culled;  /* chunk ou triangulo fora do frustum */
+    u32 tris_frustum_culled;  /* chunk or triangle outside do frustum */
     u32 tris_backface_culled;
-    u32 tris_clipped;         /* precisaram de clip (near/laterais) */
-    u32 tris_out;             /* triangulos enviados ao GS          */
+    u32 tris_clipped;         /* precisaram of clip (near/laterais) */
+    u32 tris_out;             /* triangulos enviados to the GS          */
     u32 verts_out;
     u32 dma_bytes;            /* estimativa: 144 B/tri + 32 B/range */
     u32 ranges_drawn;
-    u32 verts_transformed;    /* custo EE real (chunk culled nao conta) */
+    u32 verts_transformed;    /* custo EE real (chunk culled not account) */
     u32 chunks_in, chunks_culled;
-    u32 fog_tris;             /* tris enviados com fog nativo do GS */
-    u32 fog_subdiv_tris;      /* tris extras da subdivisao anti-Gouraud */
+    u32 fog_tris;             /* tris enviados with fog nativo do GS */
+    u32 fog_subdiv_tris;      /* tris extras of the subdivisao anti-Gouraud */
     u32 fog_max_err_x10;      /* maior erro Gouraud residual x10
                                  (erro exato dos tris emitidos) */
-    u32 fog_stop_budget;      /* tris c/ erro>limiar sem split: orcamento */
-    u32 fog_stop_depth;       /* idem: profundidade de subdivisao */
-    u32 fog_stop_edge;        /* idem: tri pequeno demais em tela */
-    int overflow;             /* buffer de saida estourou (nao deve)*/
+    u32 fog_stop_budget;      /* tris c/ error>limiar without split: budget */
+    u32 fog_stop_depth;       /* idem: depth of subdivisao */
+    u32 fog_stop_edge;        /* idem: tri small other in screen */
+    int overflow;             /* buffer of output estourou (not must)*/
 } MeshStats;
 
 /* Desenha um mesh. textures[range.texture_id] ja deve estar na VRAM

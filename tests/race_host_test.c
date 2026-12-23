@@ -179,9 +179,10 @@ int main(int argc, char **argv)
     {
         Race r3; race_start(&r3, &rd); r3.countdown = 0;
         RaceKart *k = &r3.karts[0];
-        /* teleporta p/ depois do checkpoint 1, fora do segmento
-         * (lateral), e anda 1 frame: deve avancar, nao travar */
-        k->lap = 1; k->checkpoint = 1;
+        /* Fase 19F anti-atalho: teleportar p/ depois do cp1,
+         * fora do segmento, NAO avanca (antes avancava pelo
+         * plano: atalho em curva U). Avanco so cruzando. */
+        k->lap = 1; k->checkpoint = 1; k->cp_total = 27;
         const RaceCheckpoint *c1 = &rd.cpoi[1];
         k->pos[0] = (c1->x1 + c1->x2) / 2 + FX(30.0f);
         k->pos[2] = (c1->z1 + c1->z2) / 2 + FX(24.0f);
@@ -191,11 +192,12 @@ int main(int argc, char **argv)
             k->pos[1] = gy2;
         RaceInput2 in; memset(&in, 0, sizeof(in)); in.accel = 1;
         race_step(&r3, &in);
-        printf("checkpoint plano: cp=%d (esperado >=2)\n", k->checkpoint);
-        if (k->checkpoint < 2) cp_ok = 0;
+        printf("checkpoint anti-atalho: cp=%d (esperado 1)\n",
+               k->checkpoint);
+        if (k->checkpoint != 1) cp_ok = 0;
         float prog = race_kart_progress(&r3, k);
         printf("progresso=%.2f posicao=%d\n", prog, k->position);
-        if (!(prog > 26.0f && prog < 30.0f)) cp_ok = 0;
+        if (!(prog > 25.0f && prog < 28.0f)) cp_ok = 0;
         /* camera encostada na parede: olho encurta */
         float kp[3] = { FXF(rd.spawn[0]), FXF(rd.spawn[1]),
                         FXF(rd.spawn[2]) };

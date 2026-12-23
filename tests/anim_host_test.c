@@ -18,9 +18,33 @@ static u32 vram_next = 0x100000;
 u32 gsKit_vram_alloc(GSGLOBAL *gs, u32 size, u8 type)
 { (void)gs; (void)type; u32 r = vram_next; vram_next += (size + 8191) & ~8191u; return r; }
 u32 gsKit_texture_size(int w, int h, int psm)
-{ if (psm == GS_PSM_T8) return (u32)(w * h);
-  if (psm == GS_PSM_T4) return (u32)(w * h / 2);
-  return (u32)(w * h * 4); }
+{ /* frente 28: footprint VRAM real do gsKit (blocos 256 B,
+   * minimo de pagina), nao bytes crus - ver scene.c */
+  int bw, bh, grp;
+  if (psm == GS_PSM_CT32) { bw = (w + 7) / 8; bh = (h + 7) / 8; grp = 0; }
+  else if (psm == GS_PSM_T8) { bw = (w + 15) / 16; bh = (h + 15) / 16; grp = 0; }
+  else if (psm == GS_PSM_CT16) { bw = (w + 15) / 16; bh = (h + 7) / 8; grp = 1; }
+  else { bw = (w + 31) / 32; bh = (h + 15) / 16; grp = 1; }
+#define AL28(x, n) (((x) + (n) - 1) / (n) * (n))
+  if (!grp) {
+    if (bw < 3) {
+      if (bh < 2) return (u32)(bw * bh * 256);
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw < 5) {
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw >= 9) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    if (bh < 5) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+  }
+  if (bw < 2) {
+    if (bh < 3) return (u32)(bw * bh * 256);
+  } else if (bw == 2) {
+    if (bh < 5) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+  } else if (bw >= 5) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  if (bh >= 9) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+#undef AL28
+}
 void gsKit_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex)
 { (void)gs; (void)tex; }
 void gsKit_set_test(GSGLOBAL *gs, u8 preset) { (void)gs; (void)preset; }
@@ -582,8 +606,9 @@ int main(int argc, char **argv)
         sm.bbox_min[0] = sm.bbox_min[1] = -20; sm.bbox_min[2] = -110;
         sm.bbox_max[0] = sm.bbox_max[1] = 20; sm.bbox_max[2] = -90;
         /* fade do trovao em pista COM fog (rainbow): hold 72 +
-         * stepping 19 ticks; alpha saturado: hold mistura p/ 0 com
-         * densidade 72 -> 128*(55/127)=55 */
+         * stepping 19 ticks; vertice OPACO mantem alpha 128
+         * (passe opaco do DS; misturar p/ o FullAlpha=0 deixava
+         * a pista translucida sobre o clear azul) */
         mesh_fog_force_init(&ff, 29);
         CHECK(mesh_fog_force_current_course(1) == MESH_FOG_MATERIAL &&
               mesh_fog_force_current_kart() == MESH_FOG_MATERIAL,
@@ -598,9 +623,10 @@ int main(int argc, char **argv)
         mesh_set_env(&ge);
         rec_verts = 0; sum_a = 0; memset(&st, 0, sizeof(st));
         mesh_draw(&gs, &sm, &ident, &scam, &stex, &st);
-        CHECK(st.fog_tris == 1 && fabs(sum_a / rec_verts - 55.0) < 2.0,
-              "fade hold: densidade 72, alpha ->55 (%.1f)",
+        CHECK(st.fog_tris == 1 && fabs(sum_a / rec_verts - 128.0) < 2.0,
+              "fade hold: densidade 72, alpha opaco 128 (%.1f)",
               sum_a / rec_verts);
+        CHECK(mesh_fade_fog_level() == 72, "nivel do fade = 72");
         for (int t = 0; t < 90; t++) mesh_fade_fog_tick();
         CHECK(mesh_fade_fog_active(), "fade ainda ativo apos 90 ticks");
         mesh_set_env(&ge); /* nivel 4: quase fog da pista de volta */
@@ -622,8 +648,8 @@ int main(int argc, char **argv)
         mesh_set_env(&ne);
         rec_verts = 0; sum_a = 0; memset(&st, 0, sizeof(st));
         mesh_draw(&gs, &sm, &ident, &scam, &stex, &st);
-        CHECK(st.fog_tris == 1 && fabs(sum_a / rec_verts - 55.0) < 2.0,
-              "fade sem fog na pista: fog preto achatado liga (%.1f)",
+        CHECK(st.fog_tris == 1 && fabs(sum_a / rec_verts - 128.0) < 2.0,
+              "fade sem fog: fog preto achatado, alpha opaco (%.1f)",
               sum_a / rec_verts);
         for (int t = 0; t < 91; t++) mesh_fade_fog_tick();
         CHECK(!mesh_fade_fog_active() &&

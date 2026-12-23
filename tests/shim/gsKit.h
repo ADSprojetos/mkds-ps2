@@ -4,6 +4,7 @@
 #include <tamtypes.h>
 
 #define GS_PSM_CT32 0x00
+#define GS_PSM_CT16 0x02 /* frente 28 */
 #define GS_PSM_T8   0x13
 #define GS_PSM_T4   0x14
 #define GS_FILTER_NEAREST 0

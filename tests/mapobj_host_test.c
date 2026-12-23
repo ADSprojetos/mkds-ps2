@@ -23,9 +23,33 @@ u32 gsKit_vram_alloc(GSGLOBAL *gs, u32 size, u8 type)
     return r;
 }
 u32 gsKit_texture_size(int w, int h, int psm)
-{ if (psm == GS_PSM_T8) return (u32)(w * h);
-  if (psm == GS_PSM_T4) return (u32)(w * h / 2);
-  return (u32)(w * h * 4); }
+{ /* frente 28: footprint VRAM real do gsKit (blocos 256 B,
+   * minimo de pagina), nao bytes crus - ver scene.c */
+  int bw, bh, grp;
+  if (psm == GS_PSM_CT32) { bw = (w + 7) / 8; bh = (h + 7) / 8; grp = 0; }
+  else if (psm == GS_PSM_T8) { bw = (w + 15) / 16; bh = (h + 15) / 16; grp = 0; }
+  else if (psm == GS_PSM_CT16) { bw = (w + 15) / 16; bh = (h + 7) / 8; grp = 1; }
+  else { bw = (w + 31) / 32; bh = (h + 15) / 16; grp = 1; }
+#define AL28(x, n) (((x) + (n) - 1) / (n) * (n))
+  if (!grp) {
+    if (bw < 3) {
+      if (bh < 2) return (u32)(bw * bh * 256);
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw < 5) {
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw >= 9) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    if (bh < 5) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+  }
+  if (bw < 2) {
+    if (bh < 3) return (u32)(bw * bh * 256);
+  } else if (bw == 2) {
+    if (bh < 5) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+  } else if (bw >= 5) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  if (bh >= 9) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+#undef AL28
+}
 void gsKit_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex)
 { (void)gs; (void)tex; }
 void gsKit_set_test(GSGLOBAL *gs, u8 preset) { (void)gs; (void)preset; }
@@ -283,6 +307,302 @@ int main(int argc, char **argv)
             race_data_free(&rd);
             free(buf);
         }
+    }
+    /* ---- fase 19B: item x smashavel (tabelas originais) ---- */
+    {
+        /* atira um item no centro do 1o MapObj do kind dado,
+         * com todos os outros invisiveis p/ nao interceptar */
+        static const struct {
+            const char *track; int kind; int item;
+            int mo_state;   /* estado esperado do MapObj */
+            int item_dead;  /* 1 = fade-out, 0 = sobrevive */
+        } cases[] = {
+            /* woodbox: casco quebra e morre; banana ricocheteia
+             * sem quebrar; espinhoso quebra e atravessa */
+            {"t05", 103, OBJ_GREEN_SHELL, 1, 1},
+            {"t05", 103, OBJ_RED_SHELL, 1, 1},
+            {"t05", 103, OBJ_BANANA, 0, 0},
+            {"t05", 103, OBJ_FAKE_BOX, 0, 0},
+            {"t05", 103, OBJ_SPINY_SHELL, 1, 0},
+            /* kuribo: casco achata e morre; banana nao achata */
+            {"t10", 401, OBJ_GREEN_SHELL, 1, 1},
+            {"t10", 401, OBJ_BANANA, 0, 0},
+            {"t10", 401, OBJ_SPINY_SHELL, 1, 0},
+            /* bound: first=2 wobble (timer>0), casco ricocheteia */
+            {"t06", 424, OBJ_GREEN_SHELL, -1, 0},
+        };
+        for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]);
+             c++) {
+            static RaceData rd;
+            static Race race;
+            void *buf = NULL;
+            CHECK(load_track(dir, cases[c].track, &rd, &buf) == 0,
+                  "%s load (item smash)", cases[c].track);
+            race_start(&race, &rd);
+            RaceInput2 in;
+            memset(&in, 0, sizeof in);
+            in.accel = 1;
+            for (int f = 0; f < 200; f++) race_step(&race, &in);
+            int mi = -1;
+            for (int i = 0; i < race.mapobj_count; i++) {
+                if (race.mapobj[i].kind == cases[c].kind &&
+                    mi < 0)
+                    mi = i;
+                else
+                    race.mapobj[i].visible = 0;
+            }
+            CHECK(mi >= 0, "%s sem kind %d", cases[c].track,
+                  cases[c].kind);
+            if (mi < 0) { race_data_free(&rd); free(buf); continue; }
+            RaceMapObj *mo = &race.mapobj[mi];
+            mo->visible = 1; mo->disabled = 0; mo->state = 0;
+            mo->timer = 0;
+            ItemObject *o = &race.items.objects[0];
+            memset(o, 0, sizeof *o);
+            o->kind = (ItemObjectKind)cases[c].item;
+            o->owner = 0;
+            o->pos[0] = mo->pos[0] >> 4;
+            o->pos[1] = mo->pos[1] >> 4;
+            o->pos[2] = mo->pos[2] >> 4;
+            o->vel[0] = FX(0.5f);
+            o->life = 600;
+            race_step(&race, &in);
+            printf("item smash %s kind=%d item=%d: mo_state=%d "
+                   "mo_timer=%d item_kind=%d\n",
+                   cases[c].track, cases[c].kind, cases[c].item,
+                   mo->state, mo->timer, (int)o->kind);
+            if (cases[c].mo_state >= 0)
+                CHECK(mo->state == cases[c].mo_state,
+                      "%s kind %d item %d: mo_state=%d esperado %d",
+                      cases[c].track, cases[c].kind, cases[c].item,
+                      mo->state, cases[c].mo_state);
+            else
+                CHECK(mo->timer > 0,
+                      "bound sem wobble (timer=%d)", mo->timer);
+            CHECK((o->kind == OBJ_NONE) == cases[c].item_dead,
+                  "%s kind %d item %d: item_dead=%d esperado %d",
+                  cases[c].track, cases[c].kind, cases[c].item,
+                  o->kind == OBJ_NONE, cases[c].item_dead);
+            race_data_free(&rd);
+            free(buf);
+        }
+        /* bob-omb na woodbox: quebra + detona (life<=1) */
+        {
+            static RaceData rd;
+            static Race race;
+            void *buf = NULL;
+            CHECK(load_track(dir, "t05", &rd, &buf) == 0, "t05 load");
+            race_start(&race, &rd);
+            RaceInput2 in;
+            memset(&in, 0, sizeof in);
+            in.accel = 1;
+            for (int f = 0; f < 200; f++) race_step(&race, &in);
+            int mi = -1;
+            for (int i = 0; i < race.mapobj_count; i++) {
+                if (race.mapobj[i].kind == 103 && mi < 0) mi = i;
+                else race.mapobj[i].visible = 0;
+            }
+            CHECK(mi >= 0, "t05 sem woodbox");
+            if (mi >= 0) {
+                RaceMapObj *mo = &race.mapobj[mi];
+                mo->visible = 1; mo->disabled = 0; mo->state = 0;
+                ItemObject *o = &race.items.objects[0];
+                memset(o, 0, sizeof *o);
+                o->kind = OBJ_BOBOMB; o->owner = 0;
+                o->pos[0] = mo->pos[0] >> 4;
+                o->pos[1] = mo->pos[1] >> 4;
+                o->pos[2] = mo->pos[2] >> 4;
+                o->vel[0] = FX(0.5f);
+                o->life = 600;
+                race_step(&race, &in);
+                printf("bob-omb x woodbox: mo_state=%d life=%d\n",
+                       mo->state, o->life);
+                CHECK(mo->state == 1, "bob-omb nao quebrou woodbox");
+                CHECK(o->life <= 1, "bob-omb nao detonou (life=%d)",
+                      o->life);
+                /* respawn: WOODBOX1_BROKEN_MIN_FRAMES=900, nao 30 */
+                for (int f = 0; f < 100; f++) race_step(&race, &in);
+                CHECK(mo->state == 1,
+                      "woodbox respawnou cedo demais (state=%d)",
+                      mo->state);
+            }
+            race_data_free(&rd);
+            free(buf);
+        }
+    }
+    /* ---- frente 21: obstaculos (cano/chama/Pokey/sol) ---- */
+    {
+        /* cano t16: toque normal bloqueia (nao lanca);
+         * estrela lanca (HitPushedObjectByKart first=1) */
+        static RaceData rd; static Race race; void *buf = NULL;
+        CHECK(load_track(dir, "t16", &rd, &buf) == 0, "t16 load");
+        race_start(&race, &rd);
+        RaceInput2 in; memset(&in, 0, sizeof in); in.accel = 1;
+        for (int f = 0; f < 200; f++) race_step(&race, &in);
+        int mi = -1;
+        for (int i = 0; i < race.mapobj_count; i++)
+            if (race.mapobj[i].kind == 303 && mi < 0) mi = i;
+            else race.mapobj[i].visible = 0;
+        CHECK(mi >= 0, "t16 sem cano");
+        if (mi >= 0) {
+            RaceMapObj *mo = &race.mapobj[mi];
+            RaceKart *k = &race.karts[0];
+            k->pos[0] = mo->pos[0] >> 4; k->pos[2] = mo->pos[2] >> 4;
+            k->pos[1] = mo->pos[1] >> 4;
+            race_step(&race, &in);
+            printf("cano toque normal: state=%d\n", mo->state);
+            CHECK(mo->state == 0, "cano lancou sem estrela");
+            race.items.karts[0].star_timer = 600;
+            mo->hit_mask = 0;
+            k->pos[0] = mo->pos[0] >> 4; k->pos[2] = mo->pos[2] >> 4;
+            k->pos[1] = mo->pos[1] >> 4;
+            race_step(&race, &in);
+            printf("cano estrela: state=%d\n", mo->state);
+            CHECK(mo->state == 1, "cano nao lancou com estrela");
+        }
+        race_data_free(&rd); free(buf);
+    }
+    {
+        /* chama t14 (burner): colide e gira o kart; antes
+         * collidable=0 pulava o hit-test (sem dano) */
+        static RaceData rd; static Race race; void *buf = NULL;
+        CHECK(load_track(dir, "t14", &rd, &buf) == 0, "t14 load");
+        race_start(&race, &rd);
+        RaceInput2 in; memset(&in, 0, sizeof in); in.accel = 1;
+        for (int f = 0; f < 400; f++) race_step(&race, &in);
+        int mi = -1;
+        for (int i = 0; i < race.mapobj_count; i++)
+            if (race.mapobj[i].kind == 420 && mi < 0 &&
+                !race.mapobj[i].disabled)
+                mi = i;
+            else if (race.mapobj[i].kind != 420)
+                race.mapobj[i].visible = 0;
+        CHECK(mi >= 0, "t14 sem burner ativo");
+        if (mi >= 0) {
+            RaceMapObj *mo = &race.mapobj[mi];
+            RaceKart *k = &race.karts[0];
+            k->spin_timer = 0;
+            k->pos[0] = mo->pos[0] >> 4; k->pos[2] = mo->pos[2] >> 4;
+            k->pos[1] = (mo->pos[1] + mo->extent[1]) >> 4;
+            race_step(&race, &in);
+            printf("burner: spin=%d escala=%.2f/%.2f\n",
+                   k->spin_timer, mo->scale[0], mo->scale[1]);
+            CHECK(k->spin_timer > 0, "burner nao girou o kart");
+        }
+        race_data_free(&rd); free(buf);
+    }
+    {
+        /* Pokey t04: toque normal = fast wobble; estrela =
+         * pecas espalham voando */
+        static RaceData rd; static Race race; void *buf = NULL;
+        CHECK(load_track(dir, "t04", &rd, &buf) == 0, "t04 load");
+        race_start(&race, &rd);
+        RaceInput2 in; memset(&in, 0, sizeof in); in.accel = 1;
+        for (int f = 0; f < 200; f++) race_step(&race, &in);
+        int mi = -1;
+        for (int i = 0; i < race.mapobj_count; i++)
+            if (race.mapobj[i].kind == 434 && mi < 0) mi = i;
+            else race.mapobj[i].visible = 0;
+        CHECK(mi >= 0, "t04 sem sanbo");
+        if (mi >= 0) {
+            RaceMapObj *mo = &race.mapobj[mi];
+            RaceKart *k = &race.karts[0];
+            k->pos[0] = mo->pos[0] >> 4; k->pos[2] = mo->pos[2] >> 4;
+            k->pos[1] = mo->pos[1] >> 4;
+            race_step(&race, &in);
+            printf("sanbo toque: aux2=%d state=%d\n", mo->aux[2],
+                   mo->state);
+            CHECK(mo->aux[2] > 0, "sanbo sem fast wobble");
+            CHECK(mo->state != 2, "sanbo espalhou sem estrela");
+            race.items.karts[0].star_timer = 600;
+            mo->hit_mask = 0;
+            k->pos[0] = mo->pos[0] >> 4; k->pos[2] = mo->pos[2] >> 4;
+            k->pos[1] = mo->pos[1] >> 4;
+            race_step(&race, &in);
+            s32 px = mo->piece_pos[3][0], py = mo->piece_pos[3][1];
+            for (int f = 0; f < 10; f++) race_step(&race, &in);
+            printf("sanbo estrela: state=%d peca3 moveu=%d\n",
+                   mo->state,
+                   mo->piece_pos[3][0] != px ||
+                   mo->piece_pos[3][1] != py);
+            CHECK(mo->state == 2, "sanbo nao espalhou c/ estrela");
+            CHECK(mo->piece_pos[3][0] != px ||
+                  mo->piece_pos[3][1] != py,
+                  "pecas do sanbo nao voam");
+        }
+        race_data_free(&rd); free(buf);
+    }
+    {
+        /* sol t04: 2 bolas por parada (antes ~22) */
+        static RaceData rd; static Race race; void *buf = NULL;
+        CHECK(load_track(dir, "t04", &rd, &buf) == 0, "t04 load sol");
+        race_start(&race, &rd);
+        RaceInput2 in; memset(&in, 0, sizeof in); in.accel = 1;
+        for (int f = 0; f < 200; f++) race_step(&race, &in);
+        int mi = -1;
+        for (int i = 0; i < race.mapobj_count; i++)
+            if (race.mapobj[i].kind == 429) mi = i;
+        CHECK(mi >= 0, "t04 sem sol");
+        if (mi >= 0) {
+            RaceMapObj *mo = &race.mapobj[mi];
+            mo->state = 2; /* WAIT_AT_PATH_POINT */
+            RaceKart *k = &race.karts[0];
+            k->pos[0] = mo->pos[0] >> 4; k->pos[2] = mo->pos[2] >> 4;
+            int spawned = 0, prev_active = 0;
+            for (int f = 0; f < 400; f++) {
+                race_step(&race, &in);
+                int active = 0;
+                for (int i = 0; i < RACE_MAPOBJ_POOL_SUNFIRE; i++)
+                    if (race.pool_sunfire[i].active) active++;
+                if (active > prev_active) spawned += active - prev_active;
+                prev_active = active;
+                if (mo->state == 0 && f > 10) break;
+            }
+            printf("sol: bolas=%d state_final=%d\n", spawned,
+                   mo->state);
+            CHECK(spawned == 2, "sol atirou %d bolas (esperado 2)",
+                  spawned);
+        }
+        race_data_free(&rd); free(buf);
+    }
+    {
+        /* fireball2 t12: anel de fogo colide (antes sem dano) */
+        static RaceData rd; static Race race; void *buf = NULL;
+        CHECK(load_track(dir, "t12", &rd, &buf) == 0, "t12 load");
+        race_start(&race, &rd);
+        RaceInput2 in; memset(&in, 0, sizeof in); in.accel = 1;
+        for (int f = 0; f < 200; f++) race_step(&race, &in);
+        int mi = -1;
+        for (int i = 0; i < race.mapobj_count; i++)
+            if (race.mapobj[i].kind == 431 && mi < 0) mi = i;
+            else race.mapobj[i].visible = 0;
+        CHECK(mi >= 0, "t12 sem fireball2");
+        if (mi >= 0) {
+            RaceMapObj *mo = &race.mapobj[mi];
+            RaceKart *k = &race.karts[0];
+            int spun = 0;
+            /* varre angulos do anel colocando o kart no elemento
+             * externo (raio aux[1] mundo, plano do yaw) */
+            for (int f = 0; f < 240 && !spun; f++) {
+                float yaw = mo->rot_deg[1] * 0.01745329252f;
+                int ang = mo->aux[4] + mo->aux[5];
+                float lx = sinf(ang * 6.2831853f / 65536.0f) *
+                           mo->aux[1];
+                float ly = cosf(ang * 6.2831853f / 65536.0f) *
+                           mo->aux[1];
+                k->spin_timer = 0;
+                k->pos[0] = (mo->pos[0] >> 4) +
+                    (s32)(lx * cosf(yaw) * 256.0f);
+                k->pos[2] = (mo->pos[2] >> 4) -
+                    (s32)(lx * sinf(yaw) * 256.0f);
+                k->pos[1] = (mo->pos[1] >> 4) + (s32)(ly * 256.0f);
+                race_step(&race, &in);
+                if (k->spin_timer > 0) spun = 1;
+            }
+            printf("fireball2: spin=%d\n", spun);
+            CHECK(spun, "fireball2 nao girou o kart");
+        }
+        race_data_free(&rd); free(buf);
     }
     /* ---- GRP1 regenerado (opcional) ---- */
     if (argc > 2) {

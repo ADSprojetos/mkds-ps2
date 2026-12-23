@@ -4,7 +4,7 @@
  * Monta um MK2U sintetico em memoria (2 imagens PSMT4 + 1 layout),
  * valida parse/find/info/layout, desenho (conta sprites), caixa de
  * item/roleta com icones sinteticos e fallback sem asset. A
- * validacao dos bundles reais gerados da ROM e' tools/extrator/
+ * validacao dos bundles reais gerados da ROM e' tools/extractor/
  * validar_ui.py. */
 #include <stdio.h>
 #include <string.h>
@@ -23,7 +23,33 @@ static u32 vram_next = 0x100000;
 u32 gsKit_vram_alloc(GSGLOBAL *gs, u32 size, u8 type)
 { (void)gs; (void)type; u32 r = vram_next; vram_next += size; return r; }
 u32 gsKit_texture_size(int w, int h, int psm)
-{ return (u32)(w * h * (psm == GS_PSM_CT32 ? 4 : psm == GS_PSM_T4 ? 1 : 2) / 2); }
+{ /* frente 28: footprint VRAM real do gsKit (blocos 256 B,
+   * minimo de pagina), nao bytes crus - ver scene.c */
+  int bw, bh, grp;
+  if (psm == GS_PSM_CT32) { bw = (w + 7) / 8; bh = (h + 7) / 8; grp = 0; }
+  else if (psm == GS_PSM_T8) { bw = (w + 15) / 16; bh = (h + 15) / 16; grp = 0; }
+  else if (psm == GS_PSM_CT16) { bw = (w + 15) / 16; bh = (h + 7) / 8; grp = 1; }
+  else { bw = (w + 31) / 32; bh = (h + 15) / 16; grp = 1; }
+#define AL28(x, n) (((x) + (n) - 1) / (n) * (n))
+  if (!grp) {
+    if (bw < 3) {
+      if (bh < 2) return (u32)(bw * bh * 256);
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw < 5) {
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw >= 9) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    if (bh < 5) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+  }
+  if (bw < 2) {
+    if (bh < 3) return (u32)(bw * bh * 256);
+  } else if (bw == 2) {
+    if (bh < 5) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+  } else if (bw >= 5) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  if (bh >= 9) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+#undef AL28
+}
 void gsKit_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex)
 { (void)gs; (void)tex; upload_count++; }
 void gsKit_set_test(GSGLOBAL *gs, u8 preset) { (void)gs; (void)preset; }
@@ -90,7 +116,7 @@ static u32 build_mk2u(void)
 int main(void)
 {
     GSGLOBAL gs; memset(&gs, 0, sizeof(gs));
-    UiBundle b;
+    UiBundle b; memset(&b, 0, sizeof(b)); /* contrato load_*: zerado */
     u32 size = build_mk2u();
     CHECK(ui_assets_load_mem(&b, mk2u, size) == 0, "parse MK2U sintetico");
     CHECK(b.filter_linear == 0, "UI nearest igual ao DS (fase 14)");
@@ -114,6 +140,23 @@ int main(void)
           sprite_count == 1, "desenha goal_mr na ancora DS original");
     CHECK(ui_draw_image_ds(&gs, &b, "goal_mr99", 128, 96, 100) == 0,
           "goal_mr ausente (asset antigo) retorna 0 p/ fallback");
+    /* Frente 23 (PAR): ui_ds nao espreme mais 6,7% -- sx/sy =
+     * 1,0714, tela DS x=40..600/y=28..420 centrada em 320.
+     * goal_mr03 95x32 origem (-120,56) na ancora (128,96):
+     * x=57,5..265,3, y=338,3..403,7. */
+    sprite_count = 0;
+    CHECK(ui_draw_image_ds(&gs, &b, "goal_mr03", 128, 96, 100) == 1 &&
+          last_x1 > 57.0f && last_x1 < 58.0f &&
+          last_y1 > 338.0f && last_y1 < 339.0f &&
+          (last_x2 - last_x1) / 95.0f > 2.187f &&
+          (last_x2 - last_x1) / 95.0f < 2.188f &&
+          (last_y2 - last_y1) / 32.0f > 2.041f &&
+          (last_y2 - last_y1) / 32.0f < 2.042f,
+          "ui_ds PAR sx=%.4f sy=%.4f em %.1f,%.1f",
+          (last_x2 - last_x1) / 95.0f, (last_y2 - last_y1) / 32.0f,
+          last_x1, last_y1);
+    CHECK(ui_ds_scale() > 2.041f && ui_ds_scale() < 2.042f,
+          "ui_ds_scale = sy do PAR (%.4f)", ui_ds_scale());
     CHECK(ui_layout_count(&b, "mode_s") == 1, "layout count");
     char name[24]; int x, y, flags;
     CHECK(ui_layout_entry(&b, "mode_s", 0, name, sizeof(name),
@@ -170,7 +213,26 @@ int main(void)
           "fallback bundle vazio");
     CHECK(ui_draw_item_box(&gs, &empty, 0, 0, 2.0f, 0, 4) == 0,
           "fallback item box");
+    /* teto de uploads/frame (2026-12-22, selecao): 1o upload do
+     * frame sempre acontece, o seguinte fica pendente ate o
+     * proximo reset de orcamento */
+    ui_assets_invalidate(&b);
+    upload_count = 0;
+    ui_assets_upload_budget_reset(1);
+    CHECK(ui_draw_image(&gs, &b, "itembox_frame", 0, 0, 1, 0) == 1 &&
+          upload_count == 1, "budget: 1o upload passa");
+    CHECK(ui_draw_image(&gs, &b, "item_mushroom", 0, 0, 1, 0) == 0 &&
+          upload_count == 1, "budget: 2o upload pendente");
+    ui_assets_upload_budget_reset(96 * 1024);
+    CHECK(ui_draw_image(&gs, &b, "item_mushroom", 0, 0, 1, 0) == 1 &&
+          upload_count == 2, "budget: proximo frame sobe");
+    ui_assets_upload_budget_reset(-1);
+    /* fase 19: recarregar libera o bundle anterior (sem vazamento;
+     * prova e' rodar com LeakSanitizer) e invalido nao deixa lixo */
+    CHECK(ui_assets_load_mem(&b, mk2u, size) == 0 &&
+          ui_assets_valid(&b), "reload no mesmo bundle");
     CHECK(ui_assets_load_mem(&b, "XXXX", 4) != 0, "magic invalido");
+    CHECK(!ui_assets_valid(&b), "invalido apos reload ruim");
     ui_assets_unload(&b);
     printf("%s: %d checks, %d falhas\n", fails ? "FALHOU" : "OK",
            checks, fails);

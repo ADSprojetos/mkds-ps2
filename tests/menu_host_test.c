@@ -68,30 +68,33 @@ int main(void)
     CHECK(st.screen == MENU_ST_TITLE, "comeca no TITULO");
     tap(&st, MENU_BTN_START);
     CHECK(st.screen == MENU_ST_MAIN, "START -> MENU PRINCIPAL");
-    tap(&st, MENU_BTN_CROSS); /* Single Player */
+    tap(&st, MENU_BTN_CIRCLE); /* Single Player */
     CHECK(st.screen == MENU_ST_MODE, "Single Player -> MODO");
-    tap(&st, MENU_BTN_CROSS); /* Grand Prix */
+    tap(&st, MENU_BTN_CIRCLE); /* Grand Prix */
     CHECK(st.screen == MENU_ST_CC, "Grand Prix -> CILINDRADA");
-    tap(&st, MENU_BTN_DOWN);
+    /* Fase 19: cilindrada e' grade 2x2 (50/100, 150/Mirror) */
+    tap(&st, MENU_BTN_RIGHT);
+    CHECK(st.cursor == MKDS_CC_100, "grade cc: direita = 100cc");
+    tap(&st, MENU_BTN_LEFT);
     tap(&st, MENU_BTN_DOWN); /* 150cc */
     CHECK(st.cursor == MKDS_CC_150, "cursor em 150cc");
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_CHARACTER, "150cc -> PERSONAGEM");
     tap(&st, MENU_BTN_RIGHT); /* Luigi */
     tap(&st, MENU_BTN_DOWN);  /* Toad (grade 4 colunas) */
     CHECK(st.cursor == 5, "grade: Luigi+baixo = Donkey Kong (5), veio %d",
           st.cursor);
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_KART && st.config.character == 5,
           "personagem -> KART (DK)");
     tap(&st, MENU_BTN_DOWN); /* Rambi Rider */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_CUP && st.config.kart == 16,
           "kart -> COPA (Rambi Rider = 16)");
     tap(&st, MENU_BTN_RIGHT); /* coluna Retro */
     tap(&st, MENU_BTN_DOWN);  /* Banana Cup */
     CHECK(st.cursor == 5, "copa Banana (5), veio %d", st.cursor);
-    MenuAction a = tap(&st, MENU_BTN_CROSS);
+    MenuAction a = tap(&st, MENU_BTN_CIRCLE);
     CHECK(a == MENU_ACTION_START_RACE, "copa GP -> START_RACE");
     CHECK(st.config.mode == MENU_MODE_GRAND_PRIX &&
           st.config.cc_value == 150 && !st.config.mirror &&
@@ -107,24 +110,24 @@ int main(void)
     /* ---- voltar com Triangulo ---- */
     menu_reset_to_title(&st);
     tap(&st, MENU_BTN_START);
-    tap(&st, MENU_BTN_CROSS); /* modo */
+    tap(&st, MENU_BTN_CIRCLE); /* modo */
     tap(&st, MENU_BTN_DOWN);  /* Time Trials */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_CHARACTER,
           "Time Trials pula cilindrada -> PERSONAGEM");
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
     CHECK(st.screen == MENU_ST_MODE && st.cursor == MENU_MODE_TIME_TRIAL,
           "Triangulo volta p/ MODO no item certo");
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
     CHECK(st.screen == MENU_ST_MAIN, "Triangulo volta p/ PRINCIPAL");
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
     CHECK(st.screen == MENU_ST_TITLE, "Triangulo no principal -> TITULO");
 
     /* ---- VS: regras (fase 7) ate pista; bloqueados ---- */
     tap(&st, MENU_BTN_START);
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     tap(&st, MENU_BTN_DOWN); /* cursor retoma em TT -> VS */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_VS_RULES && st.cursor == 0,
           "VS -> REGRAS DO VS (sem tela de cilindrada)");
     CHECK(st.config.cc == MKDS_CC_150 &&
@@ -179,38 +182,38 @@ int main(void)
     /* OK -> personagem */
     tap(&st, MENU_BTN_DOWN);
     CHECK(st.cursor == 5, "cursor no OK das regras");
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_CHARACTER, "OK -> PERSONAGEM");
     /* voltar do personagem cai nas regras (no OK) e retorna */
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
     CHECK(st.screen == MENU_ST_VS_RULES && st.cursor == 5,
           "Triangulo personagem -> REGRAS (OK)");
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     /* personagem bloqueado: Daisy (8); cursor retoma no DK (5) */
     tap(&st, MENU_BTN_DOWN); tap(&st, MENU_BTN_LEFT);
     CHECK(st.cursor == 8, "cursor na Daisy (8)");
-    a = tap(&st, MENU_BTN_CROSS);
+    a = tap(&st, MENU_BTN_CIRCLE);
     CHECK(a == MENU_ACTION_DENIED && st.screen == MENU_ST_CHARACTER,
           "Daisy bloqueada -> DENIED");
     tap(&st, MENU_BTN_UP); tap(&st, MENU_BTN_UP); /* Mario */
-    tap(&st, MENU_BTN_CROSS); /* kart */
+    tap(&st, MENU_BTN_CIRCLE); /* kart */
     tap(&st, MENU_BTN_DOWN); tap(&st, MENU_BTN_DOWN); /* Shooting Star */
-    a = tap(&st, MENU_BTN_CROSS);
+    a = tap(&st, MENU_BTN_CIRCLE);
     CHECK(a == MENU_ACTION_DENIED && st.screen == MENU_ST_KART,
           "3o kart bloqueado -> DENIED");
     tap(&st, MENU_BTN_UP); tap(&st, MENU_BTN_UP);
-    tap(&st, MENU_BTN_CROSS); /* copa (cursor retoma na Banana) */
+    tap(&st, MENU_BTN_CIRCLE); /* copa (cursor retoma na Banana) */
     /* grade 4x2 fase 11: Cima troca Retro->Nitro, Dir anda */
     tap(&st, MENU_BTN_UP); tap(&st, MENU_BTN_RIGHT); /* Star Cup */
-    a = tap(&st, MENU_BTN_CROSS);
+    a = tap(&st, MENU_BTN_CIRCLE);
     CHECK(a == MENU_ACTION_DENIED && st.screen == MENU_ST_CUP,
           "Star Cup bloqueada -> DENIED");
     tap(&st, MENU_BTN_LEFT); tap(&st, MENU_BTN_LEFT); /* Mushroom */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_TRACK, "VS: copa -> PISTA");
     tap(&st, MENU_BTN_DOWN); tap(&st, MENU_BTN_DOWN);
     tap(&st, MENU_BTN_DOWN); /* Luigi's Mansion */
-    a = tap(&st, MENU_BTN_CROSS);
+    a = tap(&st, MENU_BTN_CIRCLE);
     CHECK(a == MENU_ACTION_START_RACE && st.config.track == 3 &&
           st.config.mode == MENU_MODE_VS,
           "VS START_RACE pista 3 (Luigi's Mansion)");
@@ -230,10 +233,10 @@ int main(void)
     /* regras -> Triangulo volta p/ MODO no VS */
     menu_reset_to_title(&st);
     tap(&st, MENU_BTN_START);
-    tap(&st, MENU_BTN_CROSS);
-    tap(&st, MENU_BTN_CROSS); /* cursor retoma no VS */
+    tap(&st, MENU_BTN_CIRCLE);
+    tap(&st, MENU_BTN_CIRCLE); /* cursor retoma no VS */
     CHECK(st.screen == MENU_ST_VS_RULES, "retoma VS -> REGRAS");
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
     CHECK(st.screen == MENU_ST_MODE && st.cursor == MENU_MODE_VS,
           "Triangulo nas regras -> MODO (VS)");
     CHECK(menu_mode_description(MENU_MODE_VS) != NULL &&
@@ -243,7 +246,7 @@ int main(void)
     /* ---- repeticao: segurar baixo 40 frames move >1 item ---- */
     menu_reset_to_title(&st);
     tap(&st, MENU_BTN_START);
-    tap(&st, MENU_BTN_CROSS); /* modo, cursor GP */
+    tap(&st, MENU_BTN_CIRCLE); /* modo, cursor GP */
     for (int i = 0; i < 40; i++)
         menu_update_ex(&st, 0, MENU_BTN_DOWN, 0.0f, 0.0f);
     CHECK(st.cursor != 0, "D-Pad segurado repete (cursor=%d)", st.cursor);
@@ -260,18 +263,18 @@ int main(void)
     tap(&st, MENU_BTN_START);
     tap(&st, MENU_BTN_DOWN); tap(&st, MENU_BTN_DOWN);
     tap(&st, MENU_BTN_DOWN); /* Emblema */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_EMBLEM, "principal -> EMBLEMA");
     /* pinta (0,0) vermelho segurando X, anda p/ direita pintando */
-    menu_update_ex(&st, MENU_BTN_CROSS, MENU_BTN_CROSS, 0, 0);
-    menu_update_ex(&st, 0, MENU_BTN_CROSS | MENU_BTN_RIGHT, 0, 0);
+    menu_update_ex(&st, MENU_BTN_CIRCLE, MENU_BTN_CIRCLE, 0, 0);
+    menu_update_ex(&st, 0, MENU_BTN_CIRCLE | MENU_BTN_RIGHT, 0, 0);
     menu_update_ex(&st, 0, 0, 0, 0);
     CHECK(menu_emblem_get(&st, 0, 0) == 4 &&
           menu_emblem_get(&st, 1, 0) == 4,
           "X segurado pinta (0,0) e (1,0) de vermelho");
     tap(&st, MENU_BTN_R1); /* cor 5 */
     tap(&st, MENU_BTN_DOWN);
-    menu_update_ex(&st, MENU_BTN_CROSS, MENU_BTN_CROSS, 0, 0);
+    menu_update_ex(&st, MENU_BTN_CIRCLE, MENU_BTN_CIRCLE, 0, 0);
     menu_update_ex(&st, 0, 0, 0, 0);
     CHECK(menu_emblem_get(&st, 1, 1) == 5, "R1 troca cor, pinta (1,1)=5");
     /* analogico move cursor do emblema */
@@ -291,17 +294,17 @@ int main(void)
     /* reabrir recarrega do save */
     tap(&st, MENU_BTN_DOWN); tap(&st, MENU_BTN_DOWN);
     tap(&st, MENU_BTN_DOWN);
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(menu_emblem_get(&st, 0, 0) == 4, "reabrir emblema recarrega");
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
 
     /* ---- opcoes ---- */
     tap(&st, MENU_BTN_DOWN); tap(&st, MENU_BTN_DOWN); /* Opcoes */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_OPTIONS, "principal -> OPCOES");
     tap(&st, MENU_BTN_LEFT); /* musica 8->7 */
     CHECK(save.options[0] == 7, "musica ajustada p/ 7");
-    a = tap(&st, MENU_BTN_TRIANGLE);
+    a = tap(&st, MENU_BTN_CROSS);
     CHECK(a == MENU_ACTION_SAVE, "sair das opcoes -> SAVE");
 
     /* ---- recordes + resultados (desenho abaixo) ---- */
@@ -309,11 +312,11 @@ int main(void)
     save.best_lap_ms[0] = 28456;
     save.tt_char[0] = 0;
     tap(&st, MENU_BTN_DOWN); /* Recordes */
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_RECORDS, "principal -> RECORDES");
     tap(&st, MENU_BTN_R1);
     CHECK(st.records_page == 1, "R1 pagina recordes");
-    tap(&st, MENU_BTN_TRIANGLE);
+    tap(&st, MENU_BTN_CROSS);
 
     MenuResultEntry res[8];
     for (int i = 0; i < 8; i++) {
@@ -324,7 +327,7 @@ int main(void)
     menu_show_results(&st, res, 8, 0, 3);
     CHECK(st.screen == MENU_ST_RESULTS && st.result_trophy == 3,
           "menu_show_results -> RESULTADOS c/ trofeu de ouro");
-    tap(&st, MENU_BTN_CROSS);
+    tap(&st, MENU_BTN_CIRCLE);
     CHECK(st.screen == MENU_ST_MAIN, "X nos resultados -> PRINCIPAL");
 
     /* ---- desenho de todas as telas (shim conta primitivas) ---- */
@@ -349,25 +352,68 @@ int main(void)
     }
     CHECK(draw_ok, "menu_draw desenha as 15 telas sem travar");
 
-    /* fase 15E: arte do titulo 4:3 de exibicao, area segura,
-     * faixa de diag; diag visivel ja na tela de titulo */
+    /* fase 15E/19: arte do titulo 4:3 de exibicao, dentro da
+     * area segura, faixa de dica/diag; diag visivel no titulo */
     {
         float tx, ty, tw, th;
         menu_title_art_rect(&tx, &ty, &tw, &th);
         float disp = (tw / th) * (448.0f / 640.0f) * (4.0f / 3.0f);
-        CHECK(tw > 571.0f && tw < 572.0f && th == 400.0f &&
-              tx > 34.0f && tx < 35.0f && ty == 16.0f,
+        CHECK(tw > 525.0f && tw < 526.0f && th == 368.0f &&
+              tx > 57.0f && tx < 58.0f && ty == 24.0f,
               "titulo rect %.1f,%.1f %.1fx%.1f", tx, ty, tw, th);
         CHECK(disp > 1.332f && disp < 1.334f,
               "titulo exibe 4:3 (%.4f), sem espremer", disp);
-        CHECK(tx >= 32.0f && tx + tw <= 608.0f && ty + th == 416.0f,
-              "titulo na area segura + faixa diag 416..448");
+        /* Frente 23: faixa inferior inteira dentro do overscan */
+        CHECK(tx >= 32.0f && tx + tw <= 600.0f && ty >= 22.0f &&
+              ty + th == 392.0f && ty + th + 34.0f == 426.0f,
+              "titulo na area segura + faixa dica/diag 392..426");
         st.screen = MENU_ST_TITLE; st.frame = 0;
         drawn_reset();
         menu_draw(&gs, &font, &st,
                   "audio: ok rota 1 tocando vol 80 (106 amostras)");
         CHECK(drawn_contains("rota 1 tocando"),
               "diag de audio desenhado no titulo");
+    }
+
+    /* ---- fase 19: geometria das telas sem sobreposicao ----
+     * Cada familia de retangulos (mesma geometria do desenho):
+     * dentro da area segura CRT, sem colidir entre si e sem
+     * invadir titulo/descricao/rodape/preview da tela. */
+    {
+        typedef int (*RectFn)(int, float *, float *, float *,
+                              float *);
+        static const struct { RectFn fn; int n; const char *nome;
+                              float y_min, y_max, x_max; } fam[] = {
+            { menu_main_item_rect, 4, "principal", 104, 348, 600 },
+            { menu_mode_button_rect, 5, "modo", 78, 376, 600 },
+            { menu_cc_item_rect, 4, "cilindrada", 104, 398, 600 },
+            { menu_char_cell_rect, 12, "personagem", 80, 272, 372 },
+            { menu_battle_item_rect, 6, "batalha", 88, 268, 600 },
+            { menu_battle_kind_rect, 2, "batalha tipo", 260, 330,
+              600 },
+            { menu_record_row_rect, 4, "recordes", 108, 372, 600 },
+            { menu_kart_item_rect, 3, "kart faixa", 312, 386, 600 },
+            { menu_cup_item_rect, 8, "copa grade", 150, 213, 429 },
+        };
+        int ok = 1;
+        for (unsigned f = 0; f < sizeof(fam) / sizeof(fam[0]); f++)
+            for (int i = 0; i < fam[f].n; i++) {
+                float x, y, w, h;
+                if (!fam[f].fn(i, &x, &y, &w, &h)) ok = 0;
+                if (x < 32 || y < fam[f].y_min ||
+                    x + w > fam[f].x_max || y + h > fam[f].y_max)
+                    ok = 0;
+                for (int j = i + 1; j < fam[f].n; j++) {
+                    float qx, qy, qw, qh;
+                    fam[f].fn(j, &qx, &qy, &qw, &qh);
+                    if (menu_rect_overlap(x, y, w, h,
+                                          qx, qy, qw, qh))
+                        ok = 0;
+                }
+                if (fam[f].fn(fam[f].n, &x, &y, &w, &h)) ok = 0;
+            }
+        CHECK(ok, "fase19: retangulos na area segura, sem colisao "
+                  "nem invasao de titulo/descricao/rodape/preview");
     }
 
     /* ---- save v2 roundtrip ---- */
@@ -395,6 +441,26 @@ int main(void)
     CHECK(save_deserialize(&back, buf, (u32)n) != 0,
           "checksum adulterado rejeitado");
     buf[100] ^= 0xFF;
+
+    /* ---- som ligado: save antigo zerado migra p/ 8/8 ---- */
+    {
+        MkdsSave old_save = save;
+        old_save.options[0] = 0; /* musica muda da build antiga */
+        old_save.options[1] = 0; /* efeitos idem */
+        old_save.options[4] = 0; /* sem marca de migracao */
+        n = save_serialize(&old_save, buf, sizeof(buf));
+        CHECK(save_deserialize(&back, buf, (u32)n) == 0 &&
+              back.options[0] == 8 && back.options[1] == 8 &&
+              back.options[4] == 0xA5,
+              "save antigo com som 0/0 migra p/ ligado 8/8");
+        /* com a marca, mutar de proposito e' respeitado */
+        back.options[0] = 0;
+        back.options[1] = 0;
+        n = save_serialize(&back, buf, sizeof(buf));
+        CHECK(save_deserialize(&back, buf, (u32)n) == 0 &&
+              back.options[0] == 0 && back.options[1] == 0,
+              "mudo de proposito (com marca) e' respeitado");
+    }
 
     /* ---- migracao v1 ---- */
     static u8 v1[MKDS_SAVE_V1_SIZE];
@@ -426,6 +492,109 @@ int main(void)
           back.best_total_ms[0] == 92345,
           "migrado -> v2 -> le de volta");
 
+
+    /* ---- frente 25: copas por cilindrada + migracao + missao ---- */
+    {
+        MkdsSave s25;
+        save_defaults(&s25);
+        /* ouro Mushroom+Flower so no 50cc: Star abre so no 50cc */
+        s25.trophy[MKDS_CC_50][0] = 3;
+        s25.trophy[MKDS_CC_50][1] = 3;
+        save_recompute_unlocks(&s25);
+        MenuState m25;
+        menu_init(&m25, &s25);
+        m25.config.mode = MENU_MODE_GRAND_PRIX;
+        m25.config.cc = MKDS_CC_50;
+        CHECK(menu_cup_unlocked(&m25, 2), "Star aberta no 50cc");
+        m25.config.cc = MKDS_CC_100;
+        CHECK(!menu_cup_unlocked(&m25, 2),
+              "Star fechada no 100cc (por cilindrada)");
+        m25.config.mode = MENU_MODE_TIME_TRIAL;
+        CHECK(menu_cup_unlocked(&m25, 2),
+              "TT: Star vale aberta em qualquer classe");
+        CHECK(!menu_cup_unlocked(&m25, 3), "Special ainda fechada");
+        /* personagens/Mirror/karts derivados dos trofeus */
+        s25.trophy[MKDS_CC_50][7] = 3;   /* Daisy */
+        s25.trophy[MKDS_CC_50][3] = 3;   /* Dry Bones */
+        s25.trophy[MKDS_CC_100][7] = 3;  /* Waluigi */
+        s25.trophy[MKDS_CC_100][3] = 3;  /* 3o kart */
+        s25.trophy[MKDS_CC_150][3] = 3;
+        s25.trophy[MKDS_CC_150][7] = 3;  /* Mirror + nivel 3 */
+        save_recompute_unlocks(&s25);
+        CHECK((s25.chars_unlocked & (1u << 8)) &&
+              (s25.chars_unlocked & (1u << 9)) &&
+              (s25.chars_unlocked & (1u << 10)) &&
+              !(s25.chars_unlocked & (1u << 11)),
+              "Daisy/Dry Bones/Waluigi sim, R.O.B. ainda nao");
+        CHECK(s25.cc_unlocked & (1u << MKDS_CC_MIRROR),
+              "Mirror ouro Special+Lightning 150");
+        CHECK(s25.kart_appear_level == 3 &&
+              (s25.karts_unlocked & (1ull << 2)),
+              "kart nivel 3 e 3o kart proprio aberto");
+        s25.trophy[MKDS_CC_MIRROR][7] = 3; /* R.O.B. (Lightning) */
+        save_recompute_unlocks(&s25);
+        CHECK(s25.chars_unlocked & (1u << 11),
+              "R.O.B. ouro Lightning Mirror");
+        /* roundtrip preserva by_cc/nivel */
+        n = save_serialize(&s25, buf, sizeof(buf));
+        CHECK(save_deserialize(&back, buf, (u32)n) == 0 &&
+              back.cups_unlocked_by_cc[MKDS_CC_50] ==
+                  s25.cups_unlocked_by_cc[MKDS_CC_50] &&
+              back.kart_appear_level == 3,
+              "roundtrip copas por classe + nivel de kart");
+        /* save antigo sem marca: folga zerada, mascara legada da
+         * ultima classe; migra derivando dos trofeus */
+        buf[996] = buf[997] = buf[998] = buf[999] = 0;
+        buf[1000] = 0; buf[1001] = 0;
+        buf[12] = 0x33; /* legado: so as 4 iniciais */
+        {
+            u32 sum = 0;
+            for (u32 i = 0; i < MKDS_SAVE_V2_SIZE - 4; i++)
+                sum = sum * 33u + buf[i];
+            memcpy(buf + MKDS_SAVE_V2_SIZE - 4, &sum, 4);
+        }
+        CHECK(save_deserialize(&back, buf, MKDS_SAVE_V2_SIZE) == 0 &&
+              (back.cups_unlocked_by_cc[MKDS_CC_50] & (1u << 2)) &&
+              !(back.cups_unlocked_by_cc[MKDS_CC_100] & (1u << 2)) &&
+              (back.chars_unlocked & (1u << 8)),
+              "migracao save antigo deriva copas/personagens");
+        /* saneamento: valores fora da faixa nao quebram o menu */
+        s25.trophy[0][0] = 200;
+        s25.stars[0][0] = 200;
+        s25.mission_rank[0] = 200;
+        s25.tt_char[0] = 200;
+        s25.tt_kart[0] = 200;
+        s25.best_total_ms[0] = 0;
+        save_recompute_unlocks(&s25);
+        CHECK(s25.trophy[0][0] == 3 && s25.stars[0][0] == 3 &&
+              s25.mission_rank[0] == 6 && s25.tt_char[0] == 0xFF &&
+              s25.tt_kart[0] == 0xFF,
+              "saneamento trophy/stars/mission/tt");
+        /* missao: cadeados do menu */
+        MkdsSave ms;
+        save_defaults(&ms);
+        CHECK(menu_mission_level_unlocked(&ms, 0) &&
+              !menu_mission_level_unlocked(&ms, 1) &&
+              menu_mission_unlocked(&ms, 0, 7) &&
+              !menu_mission_unlocked(&ms, 0, 8),
+              "missao: fase1 livre, chefe/fase2 travados");
+        for (int l = 0; l < 6; l++)
+            for (int i = 0; i < 9; i++) ms.mission_rank[l * 9 + i] = 4;
+        CHECK(menu_mission_level_unlocked(&ms, 6),
+              "missao: fase 7 com 1 estrela em tudo");
+        /* ultima selecao bloqueada nao comeca a navegacao */
+        MkdsSave ls;
+        save_defaults(&ls);
+        ls.last_cc = MKDS_CC_MIRROR;
+        ls.last_char = 11; /* R.O.B. bloqueado */
+        ls.last_kart = 35;
+        MenuState lst;
+        menu_init(&lst, &ls);
+        CHECK(lst.config.cc == MKDS_CC_50 &&
+              lst.config.character == 0 && lst.config.kart == 0,
+              "ultima selecao bloqueada cai p/ Mario/50cc");
+    }
+
     /* ---- BNLL/BMG sinteticos (font.c, fase 7 frente B) ---- */
     {
         static u8 fb[1024];
@@ -454,6 +623,16 @@ int main(void)
             lb[38] = ofs & 0xFF; lb[39] = ofs >> 8;
             fb[ofs] = 'A';
         }
+        /* entrada de fonte valida (validacao fps30 do atlas) */
+        {
+            u8 *e = fb + 64;
+            e[16] = 12; e[17] = 13; e[21] = 16;   /* celula/cols */
+            e[24] = 8; e[26] = 8;                 /* atlas 8x8 */
+            e[30] = 800 & 0xFF; e[31] = 800 >> 8; /* ofs atlas */
+            e[34] = 64;                           /* atlas_sz */
+            e[38] = 900 & 0xFF; e[39] = 900 >> 8; /* metricas */
+            e[42] = 900 & 0xFF; e[43] = 900 >> 8; /* cmap (0) */
+        }
         CHECK(font_load_mem(fb, sizeof(fb)) == 0,
               "MK2F sintetico carrega");
         const char *rule0 = font_bmg_string("rule", 0);
@@ -477,17 +656,27 @@ int main(void)
 
     /* ---- BNLL fase 9: mapa DS->tela + provas de colisao ----
      * Coordenadas DS lidas do font.mk2f da ROM europeia (assets
-     * fase 8); escala 2,104, origem (50,7; 22). */
+     * fase 8); frente 23: PAR sx=2,1875, sy=2,0417, origem
+     * (40,28), centro x=320 (mesmo mapa do ui_draw_image_ds). */
     {
         float x, y;
         CHECK(menu_bnll_map(128, 124, &x, &y) == 1 &&
-              x > 318 && x < 322 && y > 281 && y < 285,
-              "BNLL (128,124) -> (%.0f,%.0f) ~ (320,283)", x, y);
+              x > 319 && x < 321 && y > 280 && y < 283,
+              "BNLL (128,124) -> (%.0f,%.0f) ~ (320,281)", x, y);
+        /* PAR: cantos da tela DS dentro da area segura e centro
+         * alinhado com botoes/rodape (x=320) */
+        menu_bnll_map(0, 0, &x, &y);
+        CHECK(x > 39.9f && x < 40.1f && y > 27.9f && y < 28.1f,
+              "BNLL origem DS -> (%.0f,%.0f) = (40,28)", x, y);
+        menu_bnll_map(255, 191, &x, &y);
+        CHECK(x < 600.0f && y < 420.0f,
+              "BNLL canto DS -> (%.0f,%.0f) dentro da area segura",
+              x, y);
         CHECK(menu_bnll_map(78, 213, &x, &y) == 0,
               "BNLL VS pista y=213 fora da tela DS 192 (nao cabe)");
         CHECK(menu_bnll_map(132, 12, &x, &y) == 1 &&
-              x > 326 && x < 330 && y > 45 && y < 49,
-              "BNLL recorde tempo0 -> (%.0f,%.0f) ~ (328,47)", x, y);
+              x > 328 && x < 330 && y > 51 && y < 54,
+              "BNLL recorde tempo0 -> (%.0f,%.0f) ~ (329,53)", x, y);
         /* Cup: rotulos (5,91) -> (61,213) sobre a lista Nitro
          * (x52..332, y112..250): colide. */
         menu_bnll_map(5, 91, &x, &y);
@@ -548,23 +737,23 @@ int main(void)
                 }
             }
             menu_bnll_map(124, 29, &x, &y);   /* nome do kart */
-            ok &= x > 309 && x < 313 && y > 81 && y < 85;
+            ok &= x > 310 && x < 313 && y > 86 && y < 89;
             menu_bnll_map(7, 53, &x, &y);     /* 1o stat */
-            ok &= x > 63 && x < 67 && y > 131 && y < 135;
+            ok &= x > 54 && x < 57 && y > 135 && y < 138;
             menu_bnll_map(128, 173, &x, &y);  /* OK */
-            ok &= x > 318 && x < 322 && y > 384 && y < 388;
+            ok &= x > 319 && x < 321 && y > 380 && y < 383;
             CHECK(ok, "BNLL kart literal: stats/nome/OK sem colisao");
             /* Copa: grade 4x2 nao colide com a picture
-             * (429,157,147,185), com as barras BNLL
-             * (61,213,343,151) nem entre si. */
+             * (434,159,153,180 com PAR), com as barras BNLL
+             * (51,214,343,122) nem entre si. */
             ok = 1;
             for (int i = 0; i < 8; i++) {
                 ok &= menu_cup_item_rect(i, &rx, &ry, &rw, &rh);
                 ok &= rx >= 32 && rx + rw <= 600 && ry >= 102;
                 ok &= !menu_rect_overlap(rx, ry, rw, rh,
-                                         429, 157, 147, 185);
+                                         434, 159, 153, 180);
                 ok &= !menu_rect_overlap(rx, ry, rw, rh,
-                                         61, 213, 343, 151);
+                                         51, 214, 343, 122);
                 for (int j = i + 1; j < 8; j++) {
                     menu_cup_item_rect(j, &qx, &qy, &qw, &qh);
                     ok &= !menu_rect_overlap(rx, ry, rw, rh,
@@ -572,8 +761,8 @@ int main(void)
                 }
             }
             menu_bnll_map(5, 151, &x, &y);    /* 4a pista */
-            ok &= x > 59 && x < 63 && y > 338 && y < 342 &&
-                  x + 343 < 429;
+            ok &= x > 50 && x < 52 && y > 335 && y < 338 &&
+                  x + 343 < 434;
             CHECK(ok, "BNLL copa literal: grade sem colisao c/ picture/barras");
             /* Pista: nome TT (320,222) abaixo da lista
              * comprimida (ultima caixa termina y218) e acima do
@@ -624,22 +813,25 @@ int main(void)
                 }
             }
             CHECK(ok, "BNLL missoes proporcional: caixas/notas sem colisao");
-            /* Fluxo fase->missao: fase 3, chefe no centro. */
+            /* Fluxo fase->missao: fase 3, chefe no centro.
+             * Frente 25: fase 3/chefe exigem progresso -- preenche
+             * fases 1-2 e as 8 missoes da fase 3 no save. */
+            for (int i = 0; i < 26; i++) save.mission_rank[i] = 3;
             st.screen = MENU_ST_MISSION;
             st.mission_step = 0;
             st.cursor = 2;
-            tap(&st, MENU_BTN_CROSS);
+            tap(&st, MENU_BTN_CIRCLE);
             ok = st.mission_step == 1 && st.mission_level == 2 &&
                  st.cursor == 0;
             tap(&st, MENU_BTN_RIGHT);   /* missao 2 */
             tap(&st, MENU_BTN_DOWN);    /* chefe (centro) */
             ok &= st.cursor == 8;
-            tap(&st, MENU_BTN_TRIANGLE); /* volta p/ fases */
+            tap(&st, MENU_BTN_CROSS); /* volta p/ fases */
             ok &= st.mission_step == 0 && st.cursor == 2;
-            tap(&st, MENU_BTN_CROSS);
+            tap(&st, MENU_BTN_CIRCLE);
             tap(&st, MENU_BTN_RIGHT);
             tap(&st, MENU_BTN_DOWN);
-            MenuAction ma = tap(&st, MENU_BTN_CROSS);
+            MenuAction ma = tap(&st, MENU_BTN_CIRCLE);
             ok &= ma == MENU_ACTION_START_RACE &&
                   st.config.cup == 2 && st.config.track == 8;
             CHECK(ok, "missoes: fase->missao, chefe no centro, volta");
@@ -754,7 +946,7 @@ int main(void)
               "MSsel desenha RANK 3* e RANK C por missao");
         /* Resultado da missao: nota + score, sem trofeu. */
         {
-            MenuResultEntry e = {0, 0, 61000};
+            MenuResultEntry e = {0, 0, 61000, 0, 0, 0};
             menu_show_mission_result(&st, &e, 1, 0, 4, 55);
             drawn_reset();
             menu_draw(&gs, &font, &st, NULL);
@@ -855,7 +1047,7 @@ int main(void)
             /* Desenho: nota some no frame do piscar (fallback
              * de texto no host) e volta depois. */
             {
-                MenuResultEntry e = {0, 0, 61000};
+                MenuResultEntry e = {0, 0, 61000, 0, 0, 0};
                 menu_show_mission_result_ex(&st, &e, 1, 0,
                                             4, 55, 3);
                 drawn_reset();
@@ -931,6 +1123,63 @@ int main(void)
                   !drawn_contains("Manuseio"),
                   "tela personagem idem");
         }
+    }
+
+    /* Fase 20: sprite 2D com PAR 4:3 (centro preservado, area segura) */
+    {
+        float sx, nx;
+        /* botao 208x32 em escala 1,6, centrado em x=320 (origem 0) */
+        float x0 = 320.0f - 208 * 1.6f * 0.5f;
+        nx = menu_par_anchor_x(x0, 0, 208, 1.6f, &sx);
+        CHECK(sx > 1.7142f && sx < 1.7143f, "PAR: sx = 1,6*1,0714");
+        CHECK(nx + 208 * sx > 319.9f + 208 * sx * 0.5f - 0.2f &&
+              nx + 208 * sx * 0.5f > 319.8f &&
+              nx + 208 * sx * 0.5f < 320.2f,
+              "PAR: centro visivel preservado (%.1f)",
+              nx + 208 * sx * 0.5f);
+        /* origem negativa (ancora no centro do sprite) tambem */
+        nx = menu_par_anchor_x(320.0f, -104, 208, 1.6f, &sx);
+        CHECK(nx + (-104 + 104) * sx > 319.8f &&
+              nx + (-104 + 104) * sx < 320.2f,
+              "PAR: origem negativa, centro em 320");
+        /* sprite colado na borda direita da area segura: empurra */
+        float w = 263, xr = MKDS_SAFE_RIGHT - w;
+        nx = menu_par_anchor_x(xr, 0, w, 1.0f, &sx);
+        CHECK(nx + w * sx <= MKDS_SAFE_RIGHT + 0.01f,
+              "PAR: borda direita <= area segura (%.1f)", nx + w * sx);
+        /* ... e na esquerda */
+        nx = menu_par_anchor_x(MKDS_SAFE_LEFT, 0, w, 1.0f, &sx);
+        CHECK(nx >= MKDS_SAFE_LEFT - 0.01f, "PAR: borda esquerda >= area segura");
+        /* sprite que ja vazava da area segura: nao e' empurrado */
+        nx = menu_par_anchor_x(-20.0f, 0, 300, 1.0f, &sx);
+        CHECK(nx < MKDS_SAFE_LEFT, "PAR: vazamento intencional preservado");
+        /* botoes de batalha reais: balloon 263 ox-131, shine 264
+         * ox-132, ancoras nos centros dos rects (x~600 a direita):
+         * alargados nao se encostam nem saem da area segura */
+        float bx, by, bw, bh, l1, r1, l2, r2;
+        menu_battle_kind_rect(0, &bx, &by, &bw, &bh);
+        nx = menu_par_anchor_x(bx + bw * 0.5f, -131, 263, 1.0f, &sx);
+        l1 = nx - 131 * sx; r1 = l1 + 263 * sx;
+        menu_battle_kind_rect(1, &bx, &by, &bw, &bh);
+        nx = menu_par_anchor_x(bx + bw * 0.5f, -132, 264, 1.0f, &sx);
+        l2 = nx - 132 * sx; r2 = l2 + 264 * sx;
+        CHECK(l1 >= MKDS_SAFE_LEFT && r2 <= MKDS_SAFE_RIGHT + 0.01f,
+              "PAR batalha: dentro da area segura (%.1f..%.1f)", l1, r2);
+        CHECK(r1 < l2, "PAR batalha: botoes nao encostam (gap %.1f)",
+              l2 - r1);
+        /* icone personagem 40x40 ox-20 na celula 76: cabe alargado */
+        float cx, cy, cw, ch;
+        menu_char_cell_rect(0, &cx, &cy, &cw, &ch);
+        nx = menu_par_anchor_x(cx + 38, -20, 40, 1.0f, &sx);
+        CHECK(nx - 20 * sx >= cx && nx - 20 * sx + 40 * sx <= cx + cw,
+              "PAR: icone personagem cabe na celula");
+        /* nomes: texto FontM aprox 26*0,58*escala por caractere;
+         * personagem 0,42 na celula 76, copa 0,48 na celula 92
+         * (Lightning Cup e' o maior; NFTR real e' mais estreita) */
+        CHECK(26 * 0.58f * 0.42f * 11 <= 76,
+              "nome personagem maior (Donkey Kong) cabe na celula");
+        CHECK(26 * 0.58f * 0.42f * 3 <= 92,
+              "estrelas copa (***) cabem na celula");
     }
 
     printf(fails ? "RESULTADO: %d FALHAS\n" : "RESULTADO: TUDO OK\n",

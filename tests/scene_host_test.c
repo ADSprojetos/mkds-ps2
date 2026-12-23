@@ -19,9 +19,33 @@ static u32 vram_next = 0x100000;
 u32 gsKit_vram_alloc(GSGLOBAL *gs, u32 size, u8 type)
 { (void)gs; (void)type; u32 r = vram_next; vram_next += (size + 8191) & ~8191u; return r; }
 u32 gsKit_texture_size(int w, int h, int psm)
-{ if (psm == GS_PSM_T8) return (u32)(w * h);
-  if (psm == GS_PSM_T4) return (u32)(w * h / 2);
-  return (u32)(w * h * 4); }
+{ /* frente 28: footprint VRAM real do gsKit (blocos 256 B,
+   * minimo de pagina), nao bytes crus - ver scene.c */
+  int bw, bh, grp;
+  if (psm == GS_PSM_CT32) { bw = (w + 7) / 8; bh = (h + 7) / 8; grp = 0; }
+  else if (psm == GS_PSM_T8) { bw = (w + 15) / 16; bh = (h + 15) / 16; grp = 0; }
+  else if (psm == GS_PSM_CT16) { bw = (w + 15) / 16; bh = (h + 7) / 8; grp = 1; }
+  else { bw = (w + 31) / 32; bh = (h + 15) / 16; grp = 1; }
+#define AL28(x, n) (((x) + (n) - 1) / (n) * (n))
+  if (!grp) {
+    if (bw < 3) {
+      if (bh < 2) return (u32)(bw * bh * 256);
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw < 5) {
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw >= 9) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    if (bh < 5) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+  }
+  if (bw < 2) {
+    if (bh < 3) return (u32)(bw * bh * 256);
+  } else if (bw == 2) {
+    if (bh < 5) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+  } else if (bw >= 5) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  if (bh >= 9) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+#undef AL28
+}
 void gsKit_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex)
 { (void)gs; (void)tex; uploads++; }
 void gsKit_set_test(GSGLOBAL *gs, u8 preset) { (void)gs; (void)preset; }
@@ -71,6 +95,26 @@ int main(int argc, char **argv)
     void *track_buf = read_file(argv[1], &track_size);
     void *kart_buf = read_file(argv[2], &kart_size);
     if (!track_buf || !kart_buf) { printf("nao li os arquivos\n"); return 2; }
+
+    /* Fase 19B: aspecto 640x448 exibido em 4:3. focal_x/focal_y
+     * = (640/448)/(4/3) = 1,0714; FOV-X do DS: tan_x = tan_y*4/3;
+     * um quadrado de mundo projeta com largura fisica = altura
+     * (largura_px * PAR 0,9333 = altura_px). */
+    {
+        MeshCamera acam; memset(&acam, 0, sizeof(acam));
+        acam.fov_y_deg = 60.4f; acam.width = 640; acam.height = 448;
+        float fx = mesh_focal_x(&acam), fy = mesh_focal_y(&acam);
+        float tan_y = 224.0f / fy, tan_x = 320.0f / fx;
+        printf("aspecto: focal_x=%.2f focal_y=%.2f razao=%.4f "
+               "tan_x/tan_y=%.4f\n", fx, fy, fx / fy, tan_x / tan_y);
+        CHECK(fabsf(fx / fy - 1.0714286f) < 0.0001f,
+              "focal_x/focal_y=%.4f esperado 1,0714", fx / fy);
+        CHECK(fabsf(tan_x / tan_y - 4.0f / 3.0f) < 0.0001f,
+              "tan_x/tan_y=%.4f esperado 1,3333 (FOV-X DS)",
+              tan_x / tan_y);
+        CHECK(fabsf(fx * (14.0f / 15.0f) - fy) < 0.01f,
+              "quadrado projetado nao e' quadrado na exibicao");
+    }
 
     GSTEST test; memset(&test, 0, sizeof(test));
     GSGLOBAL gs; memset(&gs, 0, sizeof(gs));

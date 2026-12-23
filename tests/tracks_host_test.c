@@ -46,9 +46,33 @@ u32 gsKit_vram_alloc(GSGLOBAL *gs, u32 size, u8 type)
     return r;
 }
 u32 gsKit_texture_size(int w, int h, int psm)
-{ if (psm == GS_PSM_T8) return (u32)(w * h);
-  if (psm == GS_PSM_T4) return (u32)(w * h / 2);
-  return (u32)(w * h * 4); }
+{ /* frente 28: footprint VRAM real do gsKit (blocos 256 B,
+   * minimo de pagina), nao bytes crus - ver scene.c */
+  int bw, bh, grp;
+  if (psm == GS_PSM_CT32) { bw = (w + 7) / 8; bh = (h + 7) / 8; grp = 0; }
+  else if (psm == GS_PSM_T8) { bw = (w + 15) / 16; bh = (h + 15) / 16; grp = 0; }
+  else if (psm == GS_PSM_CT16) { bw = (w + 15) / 16; bh = (h + 7) / 8; grp = 1; }
+  else { bw = (w + 31) / 32; bh = (h + 15) / 16; grp = 1; }
+#define AL28(x, n) (((x) + (n) - 1) / (n) * (n))
+  if (!grp) {
+    if (bw < 3) {
+      if (bh < 2) return (u32)(bw * bh * 256);
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw < 5) {
+      if (bh >= 3) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+    } else if (bw >= 9) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    if (bh < 5) return (u32)(AL28(bw,8) * AL28(bh,4) * 256);
+    return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+  }
+  if (bw < 2) {
+    if (bh < 3) return (u32)(bw * bh * 256);
+  } else if (bw == 2) {
+    if (bh < 5) return (u32)(AL28(bw,2) * AL28(bh,2) * 256);
+  } else if (bw >= 5) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  if (bh >= 9) return (u32)(AL28(bw,4) * AL28(bh,8) * 256);
+  return (u32)(AL28(bw,4) * AL28(bh,4) * 256);
+#undef AL28
+}
 void gsKit_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex)
 { (void)gs; (void)tex; }
 void gsKit_set_test(GSGLOBAL *gs, u8 preset) { (void)gs; (void)preset; }

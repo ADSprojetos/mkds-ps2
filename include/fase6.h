@@ -9,14 +9,14 @@
  * de limite em fx12 do MUNDO DS (0xa000 = teto original) - quem
  * integra converte p/ unidades de modelo (>>4) como o race.c.
  * Divergencias restantes: docs/ENGENHARIA-REVERSA.md, secao
- * "Fase 6 - etapa C". */
+ * "Phase 6 - stage C". */
 #ifndef MKDS_FASE6_H
 #define MKDS_FASE6_H
 
 #include <tamtypes.h>
 
-/* ================= duracoes de itens (extraidas) ================= */
-/* item_star.c / kart_participant_record.c: contador encerra >450. */
+/* ================= duracoes of items (extraidas) ================= */
+/* item_star.c / kart_participant_record.c: counter encerra >450. */
 #define F6_STAR_FRAMES        451
 /* item_kinoko_p_boost.c: janela 0x1c2, reuso a cada 12 frames,
  * cada boost KART_KINOKO_BOOST_FRAMES = 0x5a. */
@@ -25,9 +25,9 @@
 #define F6_KINOKO_BOOST_FRAMES 90
 /* item_thunder.c: gThunderShrinkTimerByRank[8], fator 7/10. */
 int f6_thunder_shrink_frames(int rank);   /* 1..8 -> 510..90 */
-#define F6_SHRINK_FACTOR_FX   2867        /* 0,7 em fx12 */
+#define F6_SHRINK_FACTOR_FX   2867        /* 0,7 in fx12 */
 
-/* ================= IA dos bots ================= */
+/* ================= IA of the bots ================= */
 typedef enum { F6_AI_EASY = 0, F6_AI_NORMAL = 1, F6_AI_HARD = 2 } F6AiLevel;
 
 /* kartAIparam.bin (data/KartModelMain.carc): 480 linhas de 12 B =
@@ -60,6 +60,12 @@ s32 f6_ai_gap_limit(int kart_count, int table_index);
 s32 f6_ai_speed_limit(const F6AiParam *par, s32 base_limit, s32 current,
                       int rank, int table_index, int kart_count,
                       s32 gap_progress, int single_cpu, int inked);
+/* Limite de curva do bot (AdvanceRaceKartAiSpeedLimit): angulo
+ * p/ o link > 0x5000 (5 graus fx12) reduz o limite ate
+ * (1-0x668/4096)*0xa000 em 50 graus; so sem drift. */
+s32 f6_ai_turn_speed_limit(s32 turn_angle_deg_fx12);
+/* Cogumelo/dourado only in line: turn < 0x14000 (20 degrees). */
+#define F6_AI_ITEM_TURN_LIMIT_DEG 0x14000
 
 /* Table indices: listed (rivais principais) recebem 1 e 2, demais
  * CPUs os restantes embaralhados (rng), humano/ghost os altos em
@@ -125,11 +131,11 @@ typedef enum {
     F6_ITEM_THROWABLE = 0,  /* cascos/banana/fake/bob-omb */
     F6_ITEM_EFFECT,         /* estrela/raio/blooper/boo/bullet */
     F6_ITEM_TRIPLE,         /* triplos */
-    F6_ITEM_MUSHROOM,       /* cogumelo/dourado (regra de curva) */
+    F6_ITEM_MUSHROOM,       /* cogumelo/dourado (rule of turn) */
     F6_ITEM_OTHER
 } F6ItemClass;
 int f6_ai_item_class(int item_id);        /* ITEM_* do items.h */
-/* Frames segurando antes de usar (sorteado ao pegar). */
+/* Frames segurando before of use (sorteado to the pegar). */
 int f6_ai_item_hold_frames(int item_id, int difficulty, u32 *rng);
 /* Direcao: +1 frente, -1 tras. rank 1 joga tras, ultimo frente,
  * meio: cascos frente, banana/fake/bob-omb tras; Hard mira o
@@ -142,22 +148,22 @@ int f6_ai_item_direction(int item_id, int rank, int kart_count,
 int f6_ai_hard_target(int self, const int rank[8], const s32 dist2[8],
                       const s32 dot_front[8], int kart_count);
 
-/* ================= nota GP / estrelas / desbloqueios ================= */
-/* ranktimeGP.rtt (data/MainRace.carc): pesos lidos da ROM. */
+/* ================= note GP / stars / desbloqueios ================= */
+/* ranktimeGP.rtt (data/MainRace.carc): pesos lidos of the ROM. */
 typedef struct {
-    int rank_time_frames;   /* por pista/cc (asset do conversor) */
+    int rank_time_frames;   /* by pista/cc (asset do conversor) */
     int elapsed_frames;
     int first_place_frames;
     int start_boost;        /* 0/1 */
     int mini_turbos;
-    int item_hits_dealt;    /* +5 cada */
-    int surface_count;      /* frames/contagem fora da pista */
-    int course_contacts;    /* -20 cada */
-    int mapobj_hits;        /* -30 cada */
-    int respawns;           /* -70 cada */
+    int item_hits_dealt;    /* +5 each */
+    int surface_count;      /* frames/contagem outside of the track */
+    int course_contacts;    /* -20 each */
+    int mapobj_hits;        /* -30 each */
+    int respawns;           /* -70 each */
 } F6GpRaceScoreInput;
 int f6_gp_race_score(const F6GpRaceScoreInput *in); /* clamp +-9999 */
-/* Grade 0..7 (E,D,C,B,A,1*,2*,3*) por score acumulado + pontos. */
+/* Grade 0..7 (E,D,C,B,A,1*,2*,3*) by score acumulado + pontos. */
 int f6_gp_grade(int total_score, int total_points);
 int f6_grade_stars(int grade);            /* 5,6,7 -> 1,2,3; senao 0 */
 const char *f6_grade_name(int grade);     /* "E".."A","1*","2*","3*" */
@@ -170,7 +176,7 @@ int f6_mirror_unlocked(const u8 gold[4][8]);
 /* Personagens secretos (ordem do projeto): Daisy 9, Dry Bones 8,
  * Waluigi 10, R.O.B. 11. Retorna bitmask de personagens 8..11. */
 u32 f6_unlocked_secret_chars(const u8 gold[4][8]);
-/* Nivel de karts disponiveis 1..4 (kart_appear.ktbl). */
+/* Level of karts disponiveis 1..4 (kart_appear.ktbl). */
 int f6_kart_appear_level(const u8 gold[4][8]);
 /* Staff roll: 0 nada, 1 normal, 2 true. trophy[class][cup] =
  * 1 se trofeu qualquer; finished_cup = 3 (Special) ou 7
@@ -178,7 +184,7 @@ int f6_kart_appear_level(const u8 gold[4][8]);
 int f6_staff_roll_kind(const u8 gold[4][8], const u8 trophy[4][8],
                        int class_index, int finished_cup, int finished_rank);
 
-/* ================= VS completo ================= */
+/* ================= VS complete ================= */
 /* Tela de regras original, nesta ordem: motor, dificuldade CPU
  * (sem CPU/Easy/Normal/Hard), lista de pistas (em ordem/
  * embaralhada/unica), regra (Win Count 1..10 / Race Count
@@ -191,7 +197,7 @@ typedef enum { F6_VS_RULE_WIN = 0, F6_VS_RULE_RACE, F6_VS_RULE_FREE } F6VsRule;
 typedef enum { F6_VS_TEAMS_OFF = 0, F6_VS_TEAMS_ON,
                F6_VS_TEAMS_CHOOSE } F6VsTeams;
 typedef struct {
-    int cc;                 /* 50/100/150; mirror=1 usa 150 */
+    int cc;                 /* 50/100/150; mirror=1 uses 150 */
     int mirror;
     int cpu;                /* F6VsCpu */
     int track_list;         /* F6VsTrackList */
@@ -206,24 +212,40 @@ typedef struct {
     int race_index;
     int current_track;
     int points[8], wins[8];
-    int team[8];            /* 0/1 por kart (jogador = player_team) */
+    int last_position[8];   /* finish in the last race 1..8 */
+    int last_points[8];     /* points ganhos nela (table of the series) */
+    int team[8];            /* 0/1 by kart (player = player_team) */
     int team_points[2], team_wins[2];
-    int done, winner;       /* winner: kart ou equipe (teams) ou -1 */
-    int shuffled[33];       /* lista embaralhada (33 posicoes) */
+    int done, winner;       /* winner: kart or team (teams) or -1 */
+    int shuffled[33];       /* list embaralhada (33 positions) */
     int shuffled_pos;
     u32 rng;
 } F6VsState;
 int f6_vs_rules_valid(const F6VsRules *r);
 int f6_vs_init(F6VsState *vs, const F6VsRules *rules, u32 rng_seed);
-int f6_vs_bot_count(const F6VsState *vs);  /* sem CPU = 0 */
-/* Pontos por posicao p/ n karts (rankpoint.rpt; 8: 10,8,6,4,3,2,1,0). */
+int f6_vs_bot_count(const F6VsState *vs);  /* without CPU = 0 */
+/* Pontos por posicao p/ n karts, tabela rankpoint.rpt da ROM
+ * (LookupRankPoints): 8: 10,8,6,4,3,2,1,0; 7: 10,8,6,4,2,1,0;
+ * 6: 10,8,6,3,1,0; 5: 10,8,5,2,0; 4: 10,7,4,1; 3: 10,7,4;
+ * 2: 10,5; 1: 10. Mesma tabela de rank_points() em modes.h. */
 int f6_rank_points(int kart_count, int position);
-/* Registra corrida e avanca pista/serie. 0 ok, -1 invalido/done. */
+/* VS com equipes (linhas 8..19 do rankpoint.rpt): equilibradas
+ * (>3 karts, lados >1) ~1,5x - 4x4: 15,12,9,6,4,2,1,0;
+ * desequilibradas: 15,7,2,2,1,1,0,0 (8 karts). */
+int f6_rank_points_teams(int kart_count, int position,
+                         int team0_count, int team1_count);
+/* Classificacao da serie (order[0]=lider) entre os karts ativos:
+ * regra Win Count ordena por vitorias, as outras por pontos;
+ * desempate original (SetKartCupRanks): jogador antes dos CPUs,
+ * depois melhor chegada na ultima corrida. Slots inativos vao
+ * p/ o fim. Retorna o numero de karts ativos. */
+int f6_vs_standings(const F6VsState *vs, int order[8]);
+/* Registra race e advances pista/serie. 0 ok, -1 invalido/done. */
 int f6_vs_record_race(F6VsState *vs, const int finish_order[8]);
-/* Companheiro de equipe: IA/itens nao miram (1 = nao mirar). */
+/* Companheiro of team: IA/itens not miram (1 = not mirar). */
 int f6_vs_is_teammate(const F6VsState *vs, int a, int b);
 
-/* ================= missoes: nota e objetos ================= */
+/* ================= missions: note e objects ================= */
 /* Score de missao (race_score.c): tempo peso*(ref-elapsed)/1000,
  * hit recebido -5, contato pista -5, MapObj -10, respawn -20. */
 typedef struct {
@@ -246,7 +268,7 @@ int f6_mission_grade(int score);
 /* Rotulo da nota: 0..4 -> "E".."A", 5/6/7 -> "1*"/"2*"/"3*",
  * NULL fora de 0..7 (sem nota p/ mostrar). */
 const char *f6_mission_grade_label(int grade);
-/* Estrelas da nota: grade 5/6/7 -> 1/2/3, senao 0. */
+/* Stars of the note: grade 5/6/7 -> 1/2/3, senao 0. */
 int f6_mission_grade_stars(int grade);
 /* Save local (compatibilidade fase 6): slot guarda grade-1
  * (1..6), 0 = sem nota. O save do DS guarda o valor 2..7 direto
@@ -271,9 +293,9 @@ int f6_mission_level_grade(const u8 slots[9]);
 #define F6_MOBJ_STOP_SIGN 345
 #define F6_MOBJ_MISSION_BOX 11
 typedef struct {
-    s32 pos[3];             /* fx32 unidades de modelo */
+    s32 pos[3];             /* fx32 units of model */
     s32 scale;              /* fx12 */
-    s32 yaw_deg;            /* fx32 graus */
+    s32 yaw_deg;            /* fx32 degrees */
     u16 kind;               /* id OBJI original */
     s16 group;
     s16 settings[8];
@@ -300,7 +322,7 @@ typedef struct {
     int points_count;
     int coins_total, gates_total, boxes_total, bosses_total;
     int coins_got, gates_passed, boxes_got, bosses_hit;
-    int next_gate;          /* portoes numerados em ordem */
+    int next_gate;          /* portoes numerados in order */
     /* Fase 10 MK2O v3: KTPS do mrNN_tool.nkm (spawn do kart
      * na missao; nos palcos MR_stage o course_map nao tem
      * KTPS e o spawn muda por missao no mesmo palco, ex.
@@ -339,17 +361,17 @@ typedef struct {
     int kind;               /* OBJI 501..509 */
     int counter_limit;      /* mCounterLimit do .prm (HP) */
     s32 scale;              /* mScale fx12 */
-    s32 collision_extent_xz;/* mCollisionExtentXZ fx12 mundo */
+    s32 collision_extent_xz;/* mCollisionExtentXZ fx12 world */
     s32 walk_speed;         /* fx12 mundo/frame */
     s32 chase_speed;        /* fx12 mundo/frame */
-    int turn_angle;         /* unidades de volta/65536 por frame */
-    int detect_radius;      /* unidades de mundo */
+    int turn_angle;         /* units of volta/65536 by frame */
+    int detect_radius;      /* units of world */
     int walk_frames, chase_frames;
     const char *model_file; /* asset do conversor */
-    const char *prm_name;   /* arquivo .prm na ROM */
+    const char *prm_name;   /* file .prm in the ROM */
 } F6BossDef;
-const F6BossDef *f6_boss_def(int kind);        /* NULL se nao chefe */
-int f6_boss_kind_for_level(int level);         /* 1..7 -> OBJI, 0 fora */
+const F6BossDef *f6_boss_def(int kind);        /* NULL if not boss */
+int f6_boss_kind_for_level(int level);         /* 1..7 -> OBJI, 0 outside */
 
 typedef enum { F6_BOSS_WAIT = 0, F6_BOSS_WALK, F6_BOSS_CHASE,
                F6_BOSS_HIT, F6_BOSS_DEFEATED } F6BossStateKind;
@@ -359,23 +381,23 @@ typedef enum { F6_BOSS_WAIT = 0, F6_BOSS_WALK, F6_BOSS_CHASE,
  * o resumo legado (WAIT/WALK/CHASE/HIT/DEFEATED). */
 typedef enum {
     F6_BSCRIPT_WAIT = 0, F6_BSCRIPT_WALK, F6_BSCRIPT_CHASE,
-    F6_BSCRIPT_THROW_RING,    /* bomb/kuriking: anel de bombas */
+    F6_BSCRIPT_THROW_RING,    /* bomb/kuriking: anel of bombas */
     F6_BSCRIPT_THROW_STORED,  /* bomb: bomba guardada no kart */
-    F6_BSCRIPT_WALK_TO_BOMB,  /* bomb: buscar bomba parada */
+    F6_BSCRIPT_WALK_TO_BOMB,  /* bomb: search bomba stopped */
     F6_BSCRIPT_JUMP,          /* bomb/kuriking/donketu no ar */
-    F6_BSCRIPT_BOUNCE,        /* bomb apanhou: quica ate parar */
-    F6_BSCRIPT_STOPPED,       /* bomb parado (vulneravel) */
+    F6_BSCRIPT_BOUNCE,        /* bomb apanhou: quica until parar */
+    F6_BSCRIPT_STOPPED,       /* bomb stopped (vulneravel) */
     F6_BSCRIPT_GROW,          /* kuriking crescendo */
     F6_BSCRIPT_FACE_KART,     /* kuriking/teresa encarando */
-    F6_BSCRIPT_SLAM_MOVE,     /* iwante: mao indo p/ o kart */
-    F6_BSCRIPT_SLAM_FALL,     /* iwante: mao caindo (slam) */
-    F6_BSCRIPT_SLAM_LAND,     /* iwante: mao no chao */
+    F6_BSCRIPT_SLAM_MOVE,     /* iwante: hand indo p/ o kart */
+    F6_BSCRIPT_SLAM_FALL,     /* iwante: hand caindo (slam) */
+    F6_BSCRIPT_SLAM_LAND,     /* iwante: hand no floor */
     F6_BSCRIPT_WATER_SINK,    /* donketu afundando */
-    F6_BSCRIPT_WATER_WALK,    /* donketu andando na agua */
-    F6_BSCRIPT_WATER_JUMP,    /* donketu pulando p/ fora */
-    F6_BSCRIPT_HIDDEN,        /* teresa invisivel (alpha->0) */
-    F6_BSCRIPT_SHOW_COINS,    /* teresa mostrando moedas */
-    F6_BSCRIPT_LAUNCHED,      /* donketu lancado pelo boost */
+    F6_BSCRIPT_WATER_WALK,    /* donketu andando in the water */
+    F6_BSCRIPT_WATER_JUMP,    /* donketu pulando p/ outside */
+    F6_BSCRIPT_HIDDEN,        /* teresa invisible (alpha->0) */
+    F6_BSCRIPT_SHOW_COINS,    /* teresa mostrando coins */
+    F6_BSCRIPT_LAUNCHED,      /* donketu lancado by the boost */
     F6_BSCRIPT_REPEAT_JUMP,   /* donketu pulinhos pos-hit */
     F6_BSCRIPT_DEFEATED
 } F6BossScript;
@@ -395,45 +417,45 @@ typedef struct {
  * mExtraValue fx12 (hanachan: escala de velocidade). */
 typedef struct {
     int kind;
-    s32 pos[3];             /* fx32 modelo (desenho/colisao) */
+    s32 pos[3];             /* fx32 model (desenho/colisao) */
     s32 home[3];
     s32 dir[2];             /* heading fx12 (x,z), normalizado */
-    s32 speed;              /* fx32 modelo/frame atual */
+    s32 speed;              /* fx32 modelo/frame current */
     int state;              /* F6BossStateKind */
-    int timer;              /* frames no estado */
+    int timer;              /* frames no state */
     int hits;               /* hits validos recebidos */
-    int hit_cooldown;       /* frames sem contar novo hit */
-    int coins_held;         /* teresa: moedas roubadas */
+    int hit_cooldown;       /* frames without contar new hit */
+    int coins_held;         /* teresa: coins roubadas */
     u32 frame;
-    /* --- fase 9 --- */
+    /* --- phase 9 --- */
     int script;             /* F6BossScript */
-    int script_timer;       /* frames no script atual */
-    s32 vel[3];             /* velocidade fx32 modelo/frame */
-    s32 scale_fx;           /* escala fx12 (kuriking 4096->12288) */
+    int script_timer;       /* frames no script current */
+    s32 vel[3];             /* speed fx32 modelo/frame */
+    s32 scale_fx;           /* scale fx12 (kuriking 4096->12288) */
     s32 alpha_fx;           /* teresa: alpha fx12 0..31*4096 */
     int counter;            /* hanachan/kuriking: 0,1,2 */
     int throw_count;        /* kuriking: bombas do arremesso */
     F6BossBomb bombs[F6_BOSS_MAX_BOMBS];
-    s32 explosion_pos[3];   /* ultima explosao (fx32 modelo) */
-    /* hanachan: 4 segmentos atras da cabeca (pos/dir fx32/fx12) */
+    s32 explosion_pos[3];   /* last explosao (fx32 model) */
+    /* hanachan: 4 segments behind of the cabeca (pos/dir fx32/fx12) */
     s32 seg_pos[4][3];
     s32 seg_dir[4][2];
-    int seg_counter[4];     /* contador NSBTP de cada segmento */
+    int seg_counter[4];     /* counter NSBTP of each segment */
     /* iwante: 2 maos (pos fx32, dir fx12); active_hand 0/1 */
     s32 hand_pos[2][3];
     s32 hand_dir[2][2];
-    int active_hand, hand_phase; /* 0 approach 1 turn 2 move
+    int active_hand, hand_phase; /* 0 approach 1 turn 2 moves
                                     3 fall 4 land 5 sideways */
-    int repeats;            /* repeticoes restantes (iwante/
+    int repeats;            /* repeticoes remaining (iwante/
                                donketu pulinhos) */
     /* ambiente/path (main/conversor alimentam; sem isso vale o
      * fallback documentado em fase6.c) */
-    s32 ground_y, water_y;  /* fx32 modelo */
+    s32 ground_y, water_y;  /* fx32 model */
     int has_water;
     F6BossPathPoint path[F6_BOSS_MAX_PATH];
     int path_count, path_idx;
-    int balloons;           /* hanachan: baloes do jogador */
-    int mission_timer;      /* teresa: timer da missao (modes) */
+    int balloons;           /* hanachan: balloons do player */
+    int mission_timer;      /* teresa: timer of the mission (modes) */
     u32 rng;
 } F6BossState;
 void f6_boss_init(F6BossState *b, int kind, const s32 pos[3],
@@ -465,19 +487,19 @@ void f6_boss_set_balloons(F6BossState *b, int balloons);
 #define F6_BOMB_EXPLOSION_RADIUS_FX32 \
     (F6_BOMB_EXPLOSION_RADIUS_FX12_WORLD >> 4)   /* 17818 */
 void f6_boss_set_mission_timer(F6BossState *b, int timer);
-/* Eventos de f6_boss_update. */
+/* Eventos of f6_boss_update. */
 #define F6_BEV_HIT_KART       0x01 /* encostou no kart (empurra) */
 #define F6_BEV_DEFEATED       0x02 /* counter_limit atingido */
 #define F6_BEV_STOLE_COINS    0x04 /* teresa roubou (transfer) */
-#define F6_BEV_RETURNED_COINS 0x08 /* teresa devolveu ao apanhar */
-#define F6_BEV_HIT_COUNTED    0x10 /* hit valido contou p/ HP */
+#define F6_BEV_RETURNED_COINS 0x08 /* teresa devolveu to the apanhar */
+#define F6_BEV_HIT_COUNTED    0x10 /* hit valid contou p/ HP */
 #define F6_BEV_THREW_BOMBS    0x20 /* arremessou (bombs[] ativos) */
 #define F6_BEV_BOMB_EXPLODED  0x40 /* explosao em explosion_pos;
                                       se perto do kart, HIT_KART
                                       vem junto */
-#define F6_BEV_SLAM           0x80 /* mao do iwante pousou */
+#define F6_BEV_SLAM           0x80 /* hand do iwante pousou */
 #define F6_BEV_GREW           0x100 /* kuriking cresceu */
-#define F6_BEV_IN_WATER       0x200 /* donketu caiu na agua */
+#define F6_BEV_IN_WATER       0x200 /* donketu caiu in the water */
 /* 1 frame. kart_pos fx32 modelo; kart_boosted = mushroom/star
  * (donketu so conta empurrado com boost, como no original);
  * hit_by_item = casco/bomba acertou neste frame. Retorna
@@ -497,15 +519,15 @@ typedef struct {
     int character, kart, course_id;
     int year, month, day, minute, second, millisecond;
     int filled, has_emblem, region;
-    int lap_ms[5];          /* tempos de volta empacotados */
-    int total_ms;           /* soma das voltas validas */
-    u32 pair_bytes;         /* bytes de pares RLE */
-    u32 total_frames;       /* soma dos repeat_count */
+    int lap_ms[5];          /* tempos of lap empacotados */
+    int total_ms;           /* sum of the laps validas */
+    u32 pair_bytes;         /* bytes of pares RLE */
+    u32 total_frames;       /* sum of the repeat_count */
 } F6StaffGhostInfo;
 int f6_staff_ghost_parse(const void *buf, u32 size, F6StaffGhostInfo *out);
-/* Teclas no frame dado (varredura RLE). -1 fora do ghost. */
+/* Teclas no frame dado (varredura RLE). -1 outside do ghost. */
 int f6_staff_ghost_keys_at(const void *buf, u32 size, u32 frame);
-/* Desbloqueio: tempo total estritamente menor que o da tabela. */
+/* Desbloqueio: time total estritamente smaller that o of the tabela. */
 int f6_staff_ghost_unlocked(int total_ms, int staff_time_ms);
 
 /* ================= cerimonia / intro / creditos ================= */
@@ -534,7 +556,7 @@ typedef enum { F6_SCENE_INTRO = 0, F6_SCENE_AWARD_ENTER,
                F6_SCENE_AWARD_TROPHY, F6_SCENE_AWARD_PHOTO,
                F6_SCENE_CREDITS, F6_SCENE_DONE } F6ScenePhase;
 int f6_award_phase(u32 frame);            /* F6ScenePhase */
-int f6_credits_line(u32 frame, int line_count); /* -1 = terminou */
+int f6_credits_line(u32 frame, int line_count); /* -1 = finished */
 
 /* Camera original da cerimonia: asset award/award_cam.mk2c do
  * conversor (CAME+PATH+POIT do course_map.nkm do Award, ja em
@@ -548,7 +570,7 @@ int f6_credits_line(u32 frame, int line_count); /* -1 = terminou */
 #define F6_AWARD_CAM_MAX_POINTS 64
 #define F6_AWARD_CAM_MAX_GROUPS 12
 typedef struct {
-    s32 pos[3], look_start[3], look_end[3]; /* fx32 modelo */
+    s32 pos[3], look_start[3], look_end[3]; /* fx32 model */
     s16 fov_first, fov_second, fov_first_end, fov_second_end;
     s16 fov_blend_per_frame;
     u16 kind;
@@ -560,7 +582,7 @@ typedef struct {
 typedef struct {
     F6AwardCamEntry entries[F6_AWARD_CAM_MAX_ENTRIES];
     int entry_count;
-    s32 points[F6_AWARD_CAM_MAX_POINTS][3]; /* POIT fx32 modelo */
+    s32 points[F6_AWARD_CAM_MAX_POINTS][3]; /* POIT fx32 model */
     int point_count;
     int group_start[F6_AWARD_CAM_MAX_GROUPS];
     int group_count[F6_AWARD_CAM_MAX_GROUPS];
@@ -568,11 +590,11 @@ typedef struct {
 } F6AwardCam;
 int f6_award_cam_load(F6AwardCam *c, const void *buf, u32 size);
 typedef struct {
-    s32 pos[3], look_at[3]; /* fx32 modelo */
-    int entry;              /* entry CAME atual ou -1 */
-    int followed;           /* posicao 1..3 seguida ou 0 */
-    int strip_enabled;      /* shakeKind != 0 (faixa posicao) */
-    int half_fov;           /* mHalfFovPairFirst (angulo fx12) */
+    s32 pos[3], look_at[3]; /* fx32 model */
+    int entry;              /* entry CAME current or -1 */
+    int followed;           /* position 1..3 seguida or 0 */
+    int strip_enabled;      /* shakeKind != 0 (range position) */
+    int half_fov;           /* mHalfFovPairFirst (angle fx12) */
 } F6AwardCamFrame;
 /* kart_pos[3] = posicoes fx32 modelo dos 3 primeiros (ordem
  * do podio); frame desde o inicio da cena. 0 ok, -1 sem asset/

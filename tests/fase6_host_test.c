@@ -169,8 +169,22 @@ static void test_ai_table_drift_start(void)
         for (i = 0; i < 130; i++)
             stage = f6_ai_recovery_step(&r, 1, 0, 0);
         CHECK(stage == F6_REC_SLOW, "recuperacao slow %d", stage);
-        stage = f6_ai_recovery_step(&r, 0, 1, 0);
-        CHECK(stage == F6_REC_NONE, "recuperacao zera andando");
+        /* frente 24: sem contato o estagio zera apos o timer de
+         * 10f (nao instantaneo por andar, nao avanca sozinho) */
+        for (i = 0; i < 11; i++)
+            stage = f6_ai_recovery_step(&r, 0, 1, 0);
+        CHECK(stage == F6_REC_NONE, "recuperacao zera sem contato");
+        /* limite de curva: 5 graus = teto, 50 graus = piso */
+        CHECK(f6_ai_turn_speed_limit(0x5000) == 0xa000,
+              "curva 5 graus sem reducao");
+        CHECK(f6_ai_turn_speed_limit(0x37000) ==
+              ((0x1000 - 0x668) * 0xa000 >> 12),
+              "curva 55 graus piso %x",
+              f6_ai_turn_speed_limit(0x37000));
+        CHECK(f6_ai_turn_speed_limit(0x1c000) < 0xa000 &&
+              f6_ai_turn_speed_limit(0x1c000) >
+              f6_ai_turn_speed_limit(0x37000),
+              "curva 28 graus intermediario");
         f6_ai_recovery_init(&r);
         for (i = 0; i < 25 + 130; i++)
             stage = f6_ai_recovery_step(&r, 1, 0, 1);
@@ -184,9 +198,17 @@ static void test_ai_item(void)
     int i, h;
     for (i = 0; i < 50; i++) {
         h = f6_ai_item_hold_frames(ITEM_GREEN_SHELL, F6_AI_NORMAL, &rng);
-        CHECK(h >= 0 && h < 52, "timer arremessavel %d", h);
+        /* timer em ticks de 8 frames (turno do kart) */
+        CHECK(h >= 0 && h < 52 * 8 && h % 8 == 0,
+              "timer arremessavel %d", h);
         h = f6_ai_item_hold_frames(ITEM_STAR, F6_AI_EASY, &rng);
-        CHECK(h >= 15 && h < 25, "timer efeito easy %d", h);
+        CHECK(h >= 0 && h < 10 * 8, "timer estrela easy %d", h);
+        h = f6_ai_item_hold_frames(ITEM_MUSHROOM, F6_AI_NORMAL, &rng);
+        CHECK(h >= 0 && h < 10 * 8, "timer cogumelo %d", h);
+        h = f6_ai_item_hold_frames(ITEM_MUSHROOM3, F6_AI_NORMAL, &rng);
+        CHECK(h >= 5 * 8 && h < 15 * 8, "timer cogumelo x3 %d", h);
+        h = f6_ai_item_hold_frames(ITEM_BANANA, F6_AI_EASY, &rng);
+        CHECK(h >= 15 * 8 && h < 67 * 8, "timer banana easy %d", h);
     }
     CHECK(f6_ai_item_direction(ITEM_GREEN_SHELL, 1, 8, F6_AI_NORMAL, 0) == -1,
           "1o joga tras");
@@ -325,7 +347,8 @@ static void test_vs(void)
         CHECK(!vs.done, "free nao termina");
     }
     CHECK(f6_rank_points(8, 1) == 10 && f6_rank_points(8, 8) == 0 &&
-          f6_rank_points(2, 2) == 6, "rankpoint");
+          f6_rank_points(2, 2) == 5 && f6_rank_points(5, 4) == 2,
+          "rankpoint.rpt da ROM");
 }
 
 static void test_mission(void)

@@ -10,11 +10,11 @@
 #include "mesh.h"
 
 #define MESH_Z_MAX     65000   /* reserva 65001..65535 p/ HUD           */
-#define OUT_VERTS      4096    /* buffer de saida: 4096*48 B = 192 KB   */
-#define CACHE_VERTS    8192    /* cache de vertices transformados       */
-#define CLIP_MARGIN_PX 32.0f   /* margem fora da tela antes de clipar   */
+#define OUT_VERTS      4096    /* buffer of output: 4096*48 B = 192 KB   */
+#define CACHE_VERTS    8192    /* cache of vertices transformados       */
+#define CLIP_MARGIN_PX 32.0f   /* margem outside of the screen before of clipar   */
 
-/* bits de plano (1 = dentro) */
+/* bits of plane (1 = inside) */
 #define PL_NEAR  0x01
 #define PL_RIGHT 0x02
 #define PL_LEFT  0x04
@@ -24,9 +24,9 @@
 #define PL_ALL_CLIP (PL_NEAR|PL_RIGHT|PL_LEFT|PL_TOP|PL_BOT)
 
 typedef struct {
-    float x, y, z;      /* view space, z > 0 na frente */
+    float x, y, z;      /* view space, z > 0 in the front */
     float u, v;         /* texels */
-    float fog_d;        /* densidade GX 0..127 (fase 8; fog_on=0: 0) */
+    float fog_d;        /* densidade GX 0..127 (phase 8; fog_on=0: 0) */
     u8 r, g, b, a;      /* a = alpha pre-fog (mistura no emit) */
     u8 planes;
     u8 fog_on;
@@ -34,7 +34,7 @@ typedef struct {
 } TVert; /* 36 bytes */
 
 static TVert s_cache[CACHE_VERTS];
-static u32 s_cache_stamp[CACHE_VERTS]; /* geracao do mesh_draw atual */
+static u32 s_cache_stamp[CACHE_VERTS]; /* geracao do mesh_draw current */
 static u32 s_cache_gen = 0;
 static GSPRIMSTQPOINT s_out[OUT_VERTS] __attribute__((aligned(64)));
 
@@ -114,7 +114,7 @@ void mesh_camera_behind(MeshCamera *cam, const float kart_pos[3],
                         float kart_yaw, float dist, float height,
                         float look_ahead, float look_height)
 {
-    /* yaw=0: kart olha p/ -Z. Direcao do kart: (-sin yaw, 0, -cos yaw). */
+    /* yaw=0: kart look p/ -Z. Direction do kart: (-sin yaw, 0, -cos yaw). */
     float s = sinf(kart_yaw), c = cosf(kart_yaw);
     float eye[3] = { kart_pos[0] + s * dist,
                      kart_pos[1] + height,
@@ -148,13 +148,22 @@ void mesh_mat_yaw_pos(MeshMat34 *out, float yaw, const float pos[3])
 {
     float s = sinf(yaw), c = cosf(yaw);
     mesh_mat_identity(out);
-    /* rotacao em torno de Y (CCW visto de cima): -Z -> (-sin,0,-cos) */
+    /* rotacao in torno of Y (CCW visto of up): -Z -> (-sin,0,-cos) */
     out->m[0][0] = c;  out->m[0][2] = -s;
     out->m[2][0] = s;  out->m[2][2] = c;
     out->m[0][3] = pos[0]; out->m[1][3] = pos[1]; out->m[2][3] = pos[2];
 }
 
-/* ---------------- textura ---------------- */
+void mesh_mat_rows_pos(MeshMat34 *out, const float row[3][3],
+                       const float pos[3])
+{
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) out->m[r][c] = row[c][r];
+        out->m[r][3] = pos[r];
+    }
+}
+
+/* ---------------- texture ---------------- */
 /* Swizzle CSM1 da CLUT 256: dentro de cada bloco de 32 entradas,
  * troca os sub-blocos de 8 das posicoes 8-15 e 16-23. */
 static void clut_swizzle_csm1(u32 *dst, const u32 *src)
@@ -187,7 +196,7 @@ int mesh_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex, int width, int height,
     if (!tex->Vram) return -4;
     if (psm == GS_PSM_T8) {
         if (!clut) return -3;
-        /* copia swizzlada em buffer estatico alinhado (upload imediato) */
+        /* copy swizzlada in buffer static alinhado (upload imediato) */
         static u32 clut_swiz[256] __attribute__((aligned(64)));
         clut_swizzle_csm1(clut_swiz, (const u32 *)clut);
         tex->Clut = clut_swiz;
@@ -197,33 +206,34 @@ int mesh_texture_upload(GSGLOBAL *gs, GSTEXTURE *tex, int width, int height,
                             gsKit_texture_size(16, 16, GS_PSM_CT32),
                             GSKIT_ALLOC_USERBUFFER);
         if (!tex->VramClut) return -4;
-        gsKit_texture_upload(gs, tex); /* envia dados + CLUT 16x16 */
-        tex->Clut = (u32 *)clut;      /* volta p/ o ponteiro do chamador */
+        gsKit_texture_upload(gs, tex); /* sends dados + CLUT 16x16 */
+        tex->Clut = (u32 *)clut;      /* lap p/ o pointer do chamador */
     } else {
         gsKit_texture_upload(gs, tex);
     }
     return 0;
 }
 
-/* ---------------- desenho ---------------- */
+/* ---------------- drawing ---------------- */
 typedef struct {
     GSGLOBAL *gs;
     GSTEXTURE *tex;
-    float cx, cy, focal;      /* projecao */
+    float cx, cy, focal_x, focal_y; /* projecao (PAR 4:3) */
     float near_z;
     float inv_tex_w, inv_tex_h;
     int out_count;
-    int fog_gs;               /* range corrente com fog nativo do GS */
-    int fogcol_sent;          /* FOGCOL ja emitido neste mesh_draw */
-    int subdiv_budget;        /* tris extras de subdivisao restantes */
-    int fog_mono;             /* tabela de fog monotona (atalho spread) */
+    int fog_gs;               /* range corrente with fog nativo do GS */
+    int fogcol_sent;          /* FOGCOL already emitido in this mesh_draw */
+    int subdiv_budget;        /* tris extras of subdivisao remaining */
+    int fog_mono;             /* table of fog monotona (atalho spread) */
     float clip_cx0, clip_cx1, clip_cy0, clip_cy1; /* clip centrado (px) */
     MeshStats *stats;
 } DrawCtx;
 
-/* Ambiente DS corrente (definido adiante, junto do mesh_set_env). */
+/* Environment DS corrente (definido adiante, junto do mesh_set_env). */
 static MeshEnv s_env;
 static int s_env_on;
+static int s_fog_mono = 1; /* table monotona, calculado no set_env */
 
 int mesh_fog_gs_f(float density127)
 {
@@ -276,12 +286,12 @@ static void flush_out(DrawCtx *d)
 static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
 {
 #ifdef SHIM_GSKIT_H
-    (void)fog_bias; /* host: F nao emitido, residuo vai nas stats */
+    (void)fog_bias; /* host: F not emitido, residuo goes in the stats */
 #endif
     if (d->out_count >= OUT_VERTS) flush_out(d);
     float inv_z = 1.0f / v->z;
-    float sx = d->cx + d->focal * v->x * inv_z;
-    float sy = d->cy - d->focal * v->y * inv_z;
+    float sx = d->cx + d->focal_x * v->x * inv_z;
+    float sy = d->cy - d->focal_y * v->y * inv_z;
     int iz = (int)(MESH_Z_MAX * d->near_z * inv_z);
     if (iz < 1) iz = 1;
     if (iz > MESH_Z_MAX) iz = MESH_Z_MAX;
@@ -290,8 +300,12 @@ static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
     u8 a = v->a;
     if (s_env.alpha_scale > 0.0f && s_env.alpha_scale < 1.0f)
         a = (u8)(a * s_env.alpha_scale);
-    if (v->fog_on && v->fog_d + fog_bias > 0.0f) {
-        /* Fase 18: mesmo vies minimax do F tambem no alpha. */
+    if (v->fog_on && v->fog_d + fog_bias > 0.0f && a < 128) {
+        /* Fase 18: mesmo vies minimax do F tambem no alpha.
+         * So material translucido (a<128): vertice opaco mantem
+         * alpha cheio como no passe opaco do DS -- misturar o
+         * opaco p/ o alpha do fog (0 no fade do raio) deixava
+         * ceu/pista translucidos sobre o clear azul. */
         float f = (v->fog_d + fog_bias) / 127.0f;
         if (f > 1.0f) f = 1.0f;
         float fa = s_env.fog_alpha * (128.0f / 31.0f);
@@ -300,7 +314,21 @@ static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
     GSPRIMSTQPOINT *o = &s_out[d->out_count++];
     /* STQ: s = u_norm * q, q = 1/z -> GS interpola e divide por pixel
      * (perspectiva correta). UV do gsKit seria afim: nao usar p/ 3D. */
-    o->rgbaq = color_to_RGBAQ(v->r, v->g, v->b, a, inv_z);
+    /* Frente 17: tinte de modulacao (estrela arco-iris). Cor do
+     * vertice no GS modula a textura com 128 = 1,0: canal fora
+     * do tinte apaga (24/128) e o dominante dobra (255/128),
+     * pintando kart+piloto inteiros sem textura/VRAM nova.
+     * 0/0/0 = neutro (env zerado de quem nao usa). */
+    u8 vr = v->r, vg = v->g, vb = v->b;
+    if (s_env.tint[0] || s_env.tint[1] || s_env.tint[2]) {
+        int r = vr * s_env.tint[0] / 128;
+        int g = vg * s_env.tint[1] / 128;
+        int b = vb * s_env.tint[2] / 128;
+        vr = (u8)(r > 255 ? 255 : r);
+        vg = (u8)(g > 255 ? 255 : g);
+        vb = (u8)(b > 255 ? 255 : b);
+    }
+    o->rgbaq = color_to_RGBAQ(vr, vg, vb, a, inv_z);
     o->stq = vertex_to_STQ(v->u * d->inv_tex_w * inv_z,
                            v->v * d->inv_tex_h * inv_z);
     o->xyz2 = vertex_to_XYZ2(d->gs, sx, sy, iz);
@@ -311,7 +339,7 @@ static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
          * tem lista STQ com fog, mas o PRIM dele ja leva o FGE.
          * Vertice sem fog num range com fog (cache entre ranges)
          * leva F=255 em vez de herdar o F do vertice anterior. */
-        /* Vies minimax por triangulo (f17) no F e no alpha (f18). */
+        /* Vies minimax by triangle (f17) no F e no alpha (f18). */
         int f = v->fog_on ? mesh_fog_gs_f(v->fog_d + fog_bias) : 255;
         o->xyz2.xyz.z = (u32)iz | ((u32)f << 24);
         o->xyz2.tag = GS_XYZF2;
@@ -319,7 +347,7 @@ static void emit_vertex(DrawCtx *d, const TVert *v, float fog_bias)
 #endif
 }
 
-/* Distancias assinadas aos 5 planos de clip (>= 0 = dentro). */
+/* Distancias assinadas to the 5 planos of clip (>= 0 = inside). */
 typedef struct { float rx, lx, ty, by, near_z, far_z; } Planes;
 
 static float plane_dist(const Planes *pl, int bit, const TVert *v)
@@ -420,7 +448,7 @@ static float fog_edge_error(const MeshEnv *env, float za, float da,
     if (slope < 0) slope = 0;
     if (slope > 10) slope = 10;
     float kdiv = (float)(1 << (10 - slope)); /* x=(8z-offset)/kdiv */
-    /* candidatos: pontas + nos da tabela entre x(za) e x(zb) */
+    /* candidatos: pontas + in the of the table between x(za) e x(zb) */
     float cand[34];
     int nc = 0;
     cand[nc++] = 0.0f;
@@ -439,14 +467,14 @@ static float fog_edge_error(const MeshEnv *env, float za, float da,
             if (sk > 0.0f && sk < 1.0f) cand[nc++] = sk;
         }
     }
-    /* ordena (insertion, nc<=34) p/ varrer segmentos em ordem */
+    /* ordena (insertion, nc<=34) p/ varrer segments in order */
     for (int i = 1; i < nc; i++) {
         float v = cand[i]; int j = i - 1;
         while (j >= 0 && cand[j] > v) { cand[j + 1] = cand[j]; j--; }
         cand[j + 1] = v;
     }
     float best = 0.0f, best_s = 0.5f;
-    float emin = 0.0f, emax = 0.0f; /* extremos com sinal (fase 17) */
+    float emin = 0.0f, emax = 0.0f; /* extremos with sinal (phase 17) */
     for (int i = 0; i < nc; i++) {
         float s = cand[i];
         float real = mesh_fog_density(env, 1.0f / (wa + s * dw));
@@ -456,14 +484,14 @@ static float fog_edge_error(const MeshEnv *env, float za, float da,
         float e = es < 0.0f ? -es : es;
         if (e > best) { best = e; best_s = s; }
         if (i + 1 >= nc || dw == 0.0f || dd == 0.0f) continue;
-        /* raiz de E' dentro do segmento (s, cand[i+1]) */
+        /* root of E' inside do segment (s, cand[i+1]) */
         float sm = (s + cand[i + 1]) * 0.5f;
         float zm = 1.0f / (wa + sm * dw);
         float xm = (8.0f * zm - (float)env->fog_offset) / kdiv;
-        if (xm <= 0.0f || xm >= 31.0f) continue; /* D constante */
+        if (xm <= 0.0f || xm >= 31.0f) continue; /* D constant */
         int ki = (int)xm;
         float beta = (env->fog_table[ki + 1] - env->fog_table[ki]) *
-                     8.0f / kdiv; /* dD/dz no segmento */
+                     8.0f / kdiv; /* dD/dz no segment */
         float w2 = -beta * dw / dd;
         if (w2 <= 0.0f) continue;
         float wstar = sqrtf(w2);
@@ -633,7 +661,7 @@ float mesh_fog_tri_bias(const MeshEnv *env, const float z[3],
 #define FOG_SUBDIV_DEPTH 24
 #endif
 #ifndef FOG_SUBDIV_AREA2
-#define FOG_SUBDIV_AREA2 16.0f /* area de tela minima x2 (px^2) */
+#define FOG_SUBDIV_AREA2 16.0f /* area of screen minima x2 (px^2) */
 #endif
 typedef struct { TVert tri[3]; u8 depth; } FogWork;
 static FogWork s_fog_stack[FOG_SUBDIV_DEPTH + 2];
@@ -647,7 +675,7 @@ static void emit_tri(DrawCtx *d, const TVert tri0[3], int depth0)
     TVert tri[3];
     int depth = s_fog_stack[--sp].depth;
     memcpy(tri, s_fog_stack[sp].tri, sizeof(tri));
-    float fog_bias = 0.0f; /* fase 17: vies minimax deste tri */
+    float fog_bias = 0.0f; /* phase 17: vies minimax deste tri */
     if (d->fog_gs && tri[0].fog_on && tri[1].fog_on &&
         tri[2].fog_on) {
         float dens[3] = { tri[0].fog_d, tri[1].fog_d, tri[2].fog_d };
@@ -688,7 +716,7 @@ static void emit_tri(DrawCtx *d, const TVert tri0[3], int depth0)
             if (r2 < 0.0f) r2 = -r2;
             err = r1 > r2 ? r1 : r2;
         } else {
-            err = spread; /* teto do erro; residuo real <= isto */
+            err = spread; /* cap do error; residuo real <= this */
         }
         /* Reserva adaptativa (fase 12): com o orcamento quase no
          * fim, so erro grande parte -- sem isso os primeiros tris
@@ -707,8 +735,8 @@ static void emit_tri(DrawCtx *d, const TVert tri0[3], int depth0)
             float sx[3], sy[3], edge2 = 0.0f;
             for (int k = 0; k < 3; k++) {
                 float iz = 1.0f / tri[k].z;
-                sx[k] = d->focal * tri[k].x * iz;
-                sy[k] = d->focal * tri[k].y * iz;
+                sx[k] = d->focal_x * tri[k].x * iz;
+                sy[k] = d->focal_y * tri[k].y * iz;
             }
             for (int k = 0; k < 3; k++) {
                 int j = (k + 1) % 3;
@@ -774,8 +802,8 @@ static void emit_tri(DrawCtx *d, const TVert tri0[3], int depth0)
                 float sx[3], sy[3];
                 for (int k = 0; k < 3; k++) {
                     float iz = 1.0f / tri[k].z;
-                    sx[k] = d->focal * tri[k].x * iz;
-                    sy[k] = d->focal * tri[k].y * iz;
+                    sx[k] = d->focal_x * tri[k].x * iz;
+                    sy[k] = d->focal_y * tri[k].y * iz;
                 }
                 float area2 = (sx[1] - sx[0]) * (sy[2] - sy[0]) -
                               (sx[2] - sx[0]) * (sy[1] - sy[0]);
@@ -812,7 +840,7 @@ static MeshFogForce s_force;
 static int s_force_valid;
 
 static int mul_fixed12_rounded(int a, int b)
-{ return (a * b + 2048) >> 12; } /* MUL_FIXED12_ROUNDED da decomp. */
+{ return (a * b + 2048) >> 12; } /* MUL_FIXED12_ROUNDED of the decomp. */
 
 /* Substitui os parametros de fog de eff pelos do fade, a partir do
  * fog da pista em base (fog_on=0: pista sem fog, tabela achatada
@@ -821,10 +849,13 @@ static void fade_apply(MeshEnv *eff, const MeshEnv *base)
 {
     eff->fog_on = 1;
     eff->fog_slope = base->fog_on ? base->fog_slope : 5;
-    if (s_fade_full) { /* hold: tabela 72, cor cheia (preta), offset 0 */
+    if (s_fade_full) { /* hold: table 72, color full (black), offset 0 */
         for (int i = 0; i < 32; i++) eff->fog_table[i] = 72;
         eff->fog_color[0] = eff->fog_color[1] = eff->fog_color[2] = 0;
-        eff->fog_alpha = 0;
+        /* Alpha cheio = 31 (opaco), nao o gFadeFogFullAlpha=0 do
+         * DS: la o passe opaco ignora o alpha do fog, aqui o GS
+         * mistura com o clear e a pista virava translucida. */
+        eff->fog_alpha = 31;
         eff->fog_offset = 0;
         return;
     }
@@ -832,7 +863,7 @@ static void fade_apply(MeshEnv *eff, const MeshEnv *base)
     if (!base->fog_on) {
         for (int i = 0; i < 32; i++) eff->fog_table[i] = (u8)level;
         eff->fog_color[0] = eff->fog_color[1] = eff->fog_color[2] = 0;
-        eff->fog_alpha = 0;
+        eff->fog_alpha = 31; /* opaque: see above */
         eff->fog_offset = 0;
         return;
     }
@@ -849,7 +880,9 @@ static void fade_apply(MeshEnv *eff, const MeshEnv *base)
         int v = mul_fixed12_rounded(base->fog_color[c], course_w);
         eff->fog_color[c] = (u8)(v < 0 ? 0 : v > 128 ? 128 : v);
     }
-    int al = mul_fixed12_rounded(course_w, base->fog_alpha);
+    /* alpha: interpola p/ 31 (opaque), not p/ o FullAlpha=0 */
+    int al = mul_fixed12_rounded(course_w, base->fog_alpha) +
+             mul_fixed12_rounded(fade_w, 31);
     eff->fog_alpha = (u8)(al < 0 ? 0 : al > 31 ? 31 : al);
     eff->fog_offset = mul_fixed12_rounded(course_w, base->fog_offset);
 }
@@ -862,11 +895,32 @@ void mesh_set_env(const MeshEnv *env)
         s_env = *env;
         s_env_on = 1;
         if (s_fade_active) fade_apply(&s_env, env);
-    } else s_env_on = 0;
+        /* frente6: 1x por troca de env, nao 31 comparacoes por
+         * mesh_draw (MapObj chama mesh_draw por instancia). */
+        s_fog_mono = 1;
+        if (s_env.fog_on)
+            for (int i = 1; i < 32; i++)
+                if (s_env.fog_table[i] < s_env.fog_table[i - 1])
+                    s_fog_mono = 0;
+    } else {
+        s_env_on = 0;
+        /* alpha_scale da corrida (caixa de item/fade) nao pode
+         * vazar p/ o preview da selecao: boneco translucido ou
+         * invisivel apos correr (revisao 2026-12-22). */
+        s_env.alpha_scale = 0.0f;
+        /* front 17: tinte also not vaza p/ outside of the race */
+        s_env.tint[0] = s_env.tint[1] = s_env.tint[2] = 0;
+    }
 }
 void mesh_env_set_alpha_scale(float scale)
 {
     s_env.alpha_scale = scale;
+}
+void mesh_env_set_tint(int r, int g, int b)
+{
+    s_env.tint[0] = (u8)(r < 0 ? 0 : r > 255 ? 255 : r);
+    s_env.tint[1] = (u8)(g < 0 ? 0 : g > 255 ? 255 : g);
+    s_env.tint[2] = (u8)(b < 0 ? 0 : b > 255 ? 255 : b);
 }
 
 int mesh_env_fog_force(void)
@@ -882,11 +936,17 @@ void mesh_fade_fog_start(void)
     s_fade_hold = 0;
     s_fade_remaining = 72;
     s_fade_built_level = 72;
-    s_fade_full = 1; /* BuildFadeFog(72,1) + cor cheia */
+    s_fade_full = 1; /* BuildFadeFog(72,1) + color full */
     if (s_force_valid) s_force.phase = 1;
 }
 
 int mesh_fade_fog_active(void) { return s_fade_active; }
+
+int mesh_fade_fog_level(void)
+{
+    if (!s_fade_active) return 0;
+    return s_fade_full ? 72 : s_fade_built_level;
+}
 
 /* UpdateRace: segura 72 updates, depois BuildFadeFog(remaining,0)
  * descendo de 4 em 4; no 0 encerra (kart fog=1, course/V pelo
@@ -920,7 +980,7 @@ void mesh_fog_force_init(MeshFogForce *ff, int course_id)
     ff->phase = 0;
     s_force = *ff; /* espelho p/ scene.c (course_V/kart) */
     s_force_valid = 1;
-    /* InitRaceFog: fade zerado a cada corrida. */
+    /* InitRaceFog: fade zerado a each corrida. */
     s_fade_active = s_fade_stepping = s_fade_hold = 0;
     s_fade_remaining = s_fade_built_level = 72;
     s_fade_full = 1;
@@ -991,37 +1051,23 @@ typedef struct {
     const MeshMat34 *model;
     const MeshRangeEx *ex;
     float eye_dir[3];
+    int defer_shade; /* soup: shade only after frustum/backface (frente6) */
 } XformCtx;
 
-/* Transforma 1 vertice p/ view space (A = VM_rot*scale, t = VM*origin).
- * idx = indice do vertice (normal/no). Com animacao de no, a posicao
- * local (origin + q*scale) passa pela delta do no antes do modelo:
- * p_view = VM * delta * p_local = A' * q + t' montado por vertice. */
-static void transform_vert(const float A[3][3], const float t[3],
-                           const Planes *pl, const MeshVertex *sv, TVert *v,
-                           const XformCtx *xc, u32 idx)
+/* Shade de 1 vertice ja posicionado: UV (anim), cor (anim/seed),
+ * iluminacao GX por normal e densidade de fog. Separado do
+ * transform (frente6): no caminho soup o mesh_draw so chama isto
+ * p/ triangulo que passou frustum+backface -- antes todo vertice
+ * de chunk visivel pagava sqrt da normal + luzes + fog, inclusive
+ * os ~40% de tris de kart descartados por backface e os tris de
+ * pista fora do frustum dentro de chunk visivel. Saida identica:
+ * shade nao alimenta nenhum teste de culling (so posicao alimenta).
+ * No caminho com cache (mesh nao-soup) o transform chama na hora,
+ * p/ o vertice cacheado continuar completo. */
+static void shade_vert(const MeshVertex *sv, TVert *v,
+                       const XformCtx *xc, u32 idx)
 {
-    float px = sv->x, py = sv->y, pz = sv->z;
     const Mesh *mesh = xc ? xc->mesh : NULL;
-    if (mesh && mesh->vert_nodes && mesh->node_mats) {
-        int node = mesh->vert_nodes[idx] - 1;
-        if (node >= 0 && node < mesh->node_count) {
-            const MeshMat34 *dm = &mesh->node_mats[node];
-            float lx = mesh->origin[0] + px * mesh->scale;
-            float ly = mesh->origin[1] + py * mesh->scale;
-            float lz = mesh->origin[2] + pz * mesh->scale;
-            float wx = dm->m[0][0]*lx + dm->m[0][1]*ly + dm->m[0][2]*lz + dm->m[0][3];
-            float wy = dm->m[1][0]*lx + dm->m[1][1]*ly + dm->m[1][2]*lz + dm->m[1][3];
-            float wz = dm->m[2][0]*lx + dm->m[2][1]*ly + dm->m[2][2]*lz + dm->m[2][3];
-            /* volta p/ espaco quantizado: A/t ja incluem origin/scale */
-            px = (wx - mesh->origin[0]) / mesh->scale;
-            py = (wy - mesh->origin[1]) / mesh->scale;
-            pz = (wz - mesh->origin[2]) / mesh->scale;
-        }
-    }
-    v->x = A[0][0]*px + A[0][1]*py + A[0][2]*pz + t[0];
-    v->y = A[1][0]*px + A[1][1]*py + A[1][2]*pz + t[1];
-    v->z = A[2][0]*px + A[2][1]*py + A[2][2]*pz + t[2];
     v->u = sv->u * (1.0f / 16.0f);
     v->v = sv->v * (1.0f / 16.0f);
     v->r = sv->r; v->g = sv->g; v->b = sv->b; v->a = sv->a;
@@ -1047,7 +1093,7 @@ static void transform_vert(const float A[3][3], const float t[3],
             }
         } else if (!ex->lights && !ex->dif_amb_no_vtx &&
                    (sv->flags & MESH_VERT_NO_COLOR)) {
-            /* Sem COLOR na DL e sem luz: vale o seed diffuse. */
+            /* Without COLOR in the DL e without light: vale o seed diffuse. */
             v->r = ex->diffuse[0];
             v->g = ex->diffuse[1];
             v->b = ex->diffuse[2];
@@ -1140,7 +1186,64 @@ static void transform_vert(const float A[3][3], const float t[3],
              (s_env.fog_force == MESH_FOG_MATERIAL && ex->fog));
         v->fog_d = v->fog_on ? mesh_fog_density(&s_env, v->z) : 0.0f;
     }
+}
+
+/* Transforma 1 vertice p/ view space (A = VM_rot*scale, t = VM*origin).
+ * idx = indice do vertice (normal/no). Com animacao de no, a posicao
+ * local (origin + q*scale) passa pela delta do no antes do modelo:
+ * p_view = VM * delta * p_local = A' * q + t' montado por vertice. */
+static void transform_vert(const float A[3][3], const float t[3],
+                           const Planes *pl, const MeshVertex *sv, TVert *v,
+                           const XformCtx *xc, u32 idx)
+{
+    float px = sv->x, py = sv->y, pz = sv->z;
+    const Mesh *mesh = xc ? xc->mesh : NULL;
+    if (mesh && mesh->vert_nodes && mesh->node_mats) {
+        int node = mesh->vert_nodes[idx] - 1;
+        if (node >= 0 && node < mesh->node_count) {
+            const MeshMat34 *dm = &mesh->node_mats[node];
+            float lx = mesh->origin[0] + px * mesh->scale;
+            float ly = mesh->origin[1] + py * mesh->scale;
+            float lz = mesh->origin[2] + pz * mesh->scale;
+            float wx = dm->m[0][0]*lx + dm->m[0][1]*ly + dm->m[0][2]*lz + dm->m[0][3];
+            float wy = dm->m[1][0]*lx + dm->m[1][1]*ly + dm->m[1][2]*lz + dm->m[1][3];
+            float wz = dm->m[2][0]*lx + dm->m[2][1]*ly + dm->m[2][2]*lz + dm->m[2][3];
+            /* lap p/ espaco quantizado: A/t already incluem origin/scale */
+            px = (wx - mesh->origin[0]) / mesh->scale;
+            py = (wy - mesh->origin[1]) / mesh->scale;
+            pz = (wz - mesh->origin[2]) / mesh->scale;
+        }
+    }
+    v->x = A[0][0]*px + A[0][1]*py + A[0][2]*pz + t[0];
+    v->y = A[1][0]*px + A[1][1]*py + A[1][2]*pz + t[1];
+    v->z = A[2][0]*px + A[2][1]*py + A[2][2]*pz + t[2];
+    v->fog_on = 0; v->fog_d = 0.0f;
+    if (!xc || !xc->defer_shade)
+        shade_vert(sv, v, xc, idx);
     v->planes = plane_mask(pl, v);
+}
+
+float mesh_focal_y(const MeshCamera *cam)
+{
+    /* frente6: cache do ultimo (fov,altura). mesh_draw e o culling
+     * de MapObj chamam focal_x/focal_y por instancia -- era 2x tanf
+     * por chamada com os mesmos valores a corrida inteira. Mesmo
+     * resultado float (tanf deterministico p/ a mesma entrada). */
+    static float c_fov, c_val;
+    static int c_h;
+    if (cam->fov_y_deg == c_fov && cam->height == c_h && c_h > 0)
+        return c_val;
+    c_fov = cam->fov_y_deg;
+    c_h = cam->height;
+    c_val = (cam->height * 0.5f) /
+            tanf(cam->fov_y_deg * 0.5f * 3.14159265f / 180.0f);
+    return c_val;
+}
+float mesh_focal_x(const MeshCamera *cam)
+{
+    if (cam->height <= 0) return mesh_focal_y(cam);
+    return mesh_focal_y(cam) *
+           ((float)cam->width / (float)cam->height) / (4.0f / 3.0f);
 }
 
 void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
@@ -1150,7 +1253,7 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
     MeshStats local;
     if (!stats) { memset(&local, 0, sizeof(local)); stats = &local; }
 
-    /* VM = View * Model (view: linhas right/up/fwd, t = -R * cam_pos) */
+    /* VM = View * Model (view: lines right/up/fwd, t = -R * cam_pos) */
     float vm[3][4];
     const float *basis[3] = { cam->right, cam->up, cam->fwd };
     for (int r = 0; r < 3; r++) {
@@ -1170,7 +1273,7 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
         t[r] = vm[r][0] * mesh->origin[0] + vm[r][1] * mesh->origin[1]
              + vm[r][2] * mesh->origin[2] + vm[r][3];
     }
-    /* Escala do modelo (p/ raio dos chunks): maior norma de coluna. */
+    /* Scale do model (p/ radius of the chunks): larger norma of coluna. */
     float model_scale = 0.0f;
     for (int c = 0; c < 3; c++) {
         float l = model->m[0][c]*model->m[0][c]
@@ -1185,18 +1288,14 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
     d.gs = gs;
     d.stats = stats;
     d.subdiv_budget = FOG_SUBDIV_BUDGET;
-    d.fog_mono = 1;
-    if (s_env_on && s_env.fog_on)
-        for (int i = 1; i < 32; i++)
-            if (s_env.fog_table[i] < s_env.fog_table[i - 1])
-                d.fog_mono = 0;
+    d.fog_mono = s_fog_mono; /* calculado no mesh_set_env */
     d.cx = cam->center_x > 0.0f ? cam->center_x : cam->width * 0.5f;
     d.cy = cam->center_y > 0.0f ? cam->center_y : cam->height * 0.5f;
-    d.focal = (cam->height * 0.5f) /
-              tanf(cam->fov_y_deg * 0.5f * 3.14159265f / 180.0f);
+    d.focal_y = mesh_focal_y(cam);
+    d.focal_x = mesh_focal_x(cam);
     d.near_z = cam->near_z;
 
-    /* Retangulo de clip (preview) ou tela inteira c/ margem. */
+    /* Rectangle of clip (preview) or screen whole c/ margem. */
     int has_clip = cam->clip_x1 > cam->clip_x0 && cam->clip_y1 > cam->clip_y0;
     float clip_x0 = has_clip ? cam->clip_x0 : 0.0f;
     float clip_x1 = has_clip ? cam->clip_x1 : (float)cam->width;
@@ -1209,17 +1308,17 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
     Planes pl;
     pl.near_z = cam->near_z;
     pl.far_z = cam->far_z;
-    pl.rx = (clip_x1 + margin - d.cx) / d.focal;
-    pl.lx = (d.cx - clip_x0 + margin) / d.focal;
-    pl.ty = (d.cy - clip_y0 + margin) / d.focal;
-    pl.by = (clip_y1 + margin - d.cy) / d.focal;
-    /* Normalizadores p/ distancia esfera-plano. */
+    pl.rx = (clip_x1 + margin - d.cx) / d.focal_x;
+    pl.lx = (d.cx - clip_x0 + margin) / d.focal_x;
+    pl.ty = (d.cy - clip_y0 + margin) / d.focal_y;
+    pl.by = (clip_y1 + margin - d.cy) / d.focal_y;
+    /* Normalizadores p/ distance esfera-plano. */
     float inv_rx = 1.0f / sqrtf(pl.rx*pl.rx + 1.0f);
     float inv_lx = 1.0f / sqrtf(pl.lx*pl.lx + 1.0f);
     float inv_ty = 1.0f / sqrtf(pl.ty*pl.ty + 1.0f);
     float inv_by = 1.0f / sqrtf(pl.by*pl.by + 1.0f);
 
-    /* Cull do modelo inteiro pela bbox (8 cantos, 1 passada). */
+    /* Cull do model whole by the bbox (8 cantos, 1 passada). */
     {
         u8 or_mask = 0;
         for (int i = 0; i < 8; i++) {
@@ -1254,11 +1353,12 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
     int test_on = 0; /* ATE desligado na entrada (gsKit init; e este
                         funcao sempre restaura desligado na saida) */
     int clamp_state = 0; /* 0=repeat/repeat (init do main) */
-    (void)clamp_state;   /* host shim nao tem gs->Clamp */
+    (void)clamp_state;   /* host shim not has gs->Clamp */
     u32 cur_range = 0xFFFFFFFFu;
     int cutout = 0, no_cull = 0;
     XformCtx xc;
     xc.mesh = mesh; xc.model = model; xc.ex = NULL;
+    xc.defer_shade = !use_cache; /* soup: shade pos-culling */
     xc.eye_dir[0] = -cam->fwd[0];
     xc.eye_dir[1] = -cam->fwd[1];
     xc.eye_dir[2] = -cam->fwd[2];
@@ -1296,7 +1396,7 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
         if (index_count == 0) continue;
         stats->chunks_in++;
 
-        /* Cull do chunk pela esfera (antes de transformar nada). */
+        /* Cull do chunk by the sphere (before of transformar nothing). */
         {
             float vx = vm[0][0]*center[0] + vm[0][1]*center[1]
                      + vm[0][2]*center[2] + vm[0][3];
@@ -1348,8 +1448,8 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
                 ? GS_SETTING_ON : GS_SETTING_OFF;
             if (cutout && !test_on) {
                 gs->Test->ATST = 5;   /* GEQUAL */
-                gs->Test->AREF = 64;  /* metade do alpha opaco (128) */
-                gs->Test->AFAIL = 0;  /* KEEP: fail nao grava nada */
+                gs->Test->AREF = 64;  /* half do alpha opaque (128) */
+                gs->Test->AFAIL = 0;  /* KEEP: fail not grava nothing */
                 gs->Test->DATE = 0;
                 gsKit_set_test(gs, GS_ATEST_ON);
                 test_on = 1;
@@ -1415,6 +1515,11 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
                     continue;
                 }
             }
+            if (xc.defer_shade)
+                for (int k = 0; k < 3; k++) {
+                    u16 idx = mesh->indices[ii + k];
+                    shade_vert(&mesh->vertices[idx], &tri[k], &xc, idx);
+                }
             u8 and_m = tri[0].planes & tri[1].planes & tri[2].planes;
             if ((and_m & PL_ALL_CLIP) == PL_ALL_CLIP) {
                 emit_tri(&d, tri, 0);
@@ -1440,7 +1545,7 @@ void mesh_draw(GSGLOBAL *gs, const Mesh *mesh, const MeshMat34 *model,
     }
 #endif
 #ifndef SHIM_GSKIT_H
-    gs->PrimFogEnable = GS_SETTING_OFF; /* HUD/menu sem fog (fase 8) */
+    gs->PrimFogEnable = GS_SETTING_OFF; /* HUD/menu without fog (phase 8) */
 #endif
-    gs->PrimAlphaEnable = GS_SETTING_ON; /* HUD volta a usar alpha */
+    gs->PrimAlphaEnable = GS_SETTING_ON; /* HUD lap a use alpha */
 }

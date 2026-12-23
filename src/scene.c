@@ -1,5 +1,5 @@
 /* scene.c - ver scene.h. Formato MK2M v1 documentado no cabecalho de
- * tools/extrator/converter.py (gerador). Leitura por offsets com
+ * tools/extractor/converter.py (gerador). Leitura por offsets com
  * memcpy (sem depender de packing/alinhamento do EE). */
 #include <string.h>
 #include <stdlib.h>
@@ -12,7 +12,7 @@ static s16 rds16(const u8 *p) { s16 v; memcpy(&v, p, 2); return v; }
 static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
 static float rdf32(const u8 *p) { float v; memcpy(&v, p, 4); return v; }
 
-/* ---- chunks espaciais (fase 5, ver mesh.h) ---- */
+/* ---- chunks espaciais (phase 5, see mesh.h) ---- */
 #define CHUNK_TRIS 16
 static const MeshVertex *s_sort_verts;
 static float s_sort_origin[3], s_sort_scale, s_sort_cell;
@@ -47,7 +47,7 @@ static int tri_cmp(const void *a, const void *b)
 static int build_chunks(SceneModel *sm)
 {
     Mesh *mesh = &sm->mesh;
-    /* particao estavel por classe */
+    /* particao stable by class */
     MeshRange *sorted = malloc((mesh->range_count ? mesh->range_count : 1) *
                                sizeof(MeshRange));
     if (!sorted) return -1;
@@ -58,7 +58,7 @@ static int build_chunks(SceneModel *sm)
                   : (mesh->ranges[i].flags & MESH_RANGE_CUTOUT) ? 1 : 0;
             if (c == cls) sorted[out++] = mesh->ranges[i];
         }
-    /* arrays paralelos (fase 6) permutam junto */
+    /* arrays paralelos (phase 6) permutam junto */
     {
         u32 *perm = malloc((mesh->range_count ? mesh->range_count : 1) *
                            sizeof(u32));
@@ -175,6 +175,200 @@ static int build_chunks(SceneModel *sm)
 #define TEX_SIZE 48
 #define VERT_SIZE 24
 
+/* ---- DS flip (mirror) UV subdivision ----
+ * The GS has no mirror wrap, so scene_load folds flip-axis UVs
+ * into [0,1] per vertex (triangular wave). Folding only the
+ * endpoints collapses a triangle that crosses an integer UV
+ * boundary: the Airship mole (kind 423 cover/poo/hole) quad has
+ * u 0..2 / v 0..2, both ends fold to 0, and the whole quad
+ * sampled texel (0,0) -- transparent, invisible mole. Fix:
+ * clip such triangles against every integer line u=k / v=k in
+ * the flip axes (Sutherland-Hodgman, interpolating position,
+ * UV, color and normal), then fan-triangulate; the inserted
+ * vertex at u=1/v=1 folds to 1 and each piece interpolates
+ * inside one mirror period, exactly like DS per-pixel mirror.
+ * Scope cap: only when the flip-axis span is <= 2 (one mirror
+ * period, the prop/character case). Wider spans are tiling
+ * planes (ground repeat 4x-12x); subdividing those measured
+ * 5,958 -> 53,016 verts on x03 donkey_course, so they keep the
+ * legacy endpoint fold (no worse than before this fix). */
+typedef struct {
+    float x, y, z, u, w;
+    u8 r, g, b, a;
+    s8 n[3];
+    u8 node;
+    u16 flags;
+} FlipVert;
+
+static FlipVert flip_lerp(const FlipVert *a, const FlipVert *b, float t)
+{
+    FlipVert o;
+    o.x = a->x + (b->x - a->x) * t;
+    o.y = a->y + (b->y - a->y) * t;
+    o.z = a->z + (b->z - a->z) * t;
+    o.u = a->u + (b->u - a->u) * t;
+    o.w = a->w + (b->w - a->w) * t;
+    o.r = (u8)(a->r + (b->r - a->r) * t + 0.5f);
+    o.g = (u8)(a->g + (b->g - a->g) * t + 0.5f);
+    o.b = (u8)(a->b + (b->b - a->b) * t + 0.5f);
+    o.a = (u8)(a->a + (b->a - a->a) * t + 0.5f);
+    for (int i = 0; i < 3; i++)
+        o.n[i] = (s8)(a->n[i] + (b->n[i] - a->n[i]) * t);
+    o.node = t < 0.5f ? a->node : b->node;
+    o.flags = t < 0.5f ? a->flags : b->flags;
+    return o;
+}
+
+/* Clip polygon against u<=k (axis 0) / w<=k (axis 1), or the
+ * >= side when keep_le is 0. Returns vertex count (0 if empty
+ * or degenerate); out must hold 12 verts. */
+static int flip_clip(const FlipVert *in, int nin, int axis, float k,
+                     int keep_le, FlipVert *out)
+{
+    int n = 0;
+    if (nin < 3) return 0;
+    const FlipVert *prev = &in[nin - 1];
+    float pv = axis ? prev->w : prev->u;
+    int pin = keep_le ? pv <= k : pv >= k;
+    for (int i = 0; i < nin; i++) {
+        const FlipVert *cur = &in[i];
+        float cv = axis ? cur->w : cur->u;
+        int cin = keep_le ? cv <= k : cv >= k;
+        if (cin != pin) {
+            float t = (k - pv) / (cv - pv);
+            if (n >= 12) return 0;
+            out[n++] = flip_lerp(prev, cur, t);
+        }
+        if (cin) {
+            if (n >= 12) return 0;
+            out[n++] = *cur;
+        }
+        prev = cur; pv = cv; pin = cin;
+    }
+    return n >= 3 ? n : 0;
+}
+
+#define FLIP_MAX_POLYS 16
+/* Split tri at integer lines in flip axes. Fills polys/counts,
+ * returns polygon count, or 0 to emit the triangle as-is (no
+ * crossing, span over the cap, or scratch overflow). */
+static int flip_split(const FlipVert tri[3], u8 wrap,
+                      FlipVert polys[FLIP_MAX_POLYS][12],
+                      int counts[FLIP_MAX_POLYS])
+{
+    int np = 1;
+    memcpy(polys[0], tri, 3 * sizeof(FlipVert));
+    counts[0] = 3;
+    for (int axis = 0; axis < 2; axis++) {
+        if (!(wrap & (axis ? 8 : 4))) continue;
+        float lo = 1e30f, hi = -1e30f;
+        for (int i = 0; i < 3; i++) {
+            float v = axis ? tri[i].w : tri[i].u;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        if (hi - lo > 2.001f) return 0; /* tiling plane: legacy */
+        /* integer lines strictly inside (lo,hi) */
+        for (int k = (int)floorf(lo) + 1; (float)k < hi; k++) {
+            if ((float)k <= lo) continue;
+            /* static: 6 KiB scratch, EE stack is small;
+             * scene_load is not reentrant (see s_sort_*) */
+            static FlipVert next[FLIP_MAX_POLYS][12];
+            int ncounts[FLIP_MAX_POLYS], nnp = 0;
+            for (int pi = 0; pi < np; pi++) {
+                for (int side = 0; side < 2; side++) {
+                    FlipVert out[12];
+                    int c = flip_clip(polys[pi], counts[pi], axis,
+                                      (float)k, side == 0, out);
+                    if (!c) continue;
+                    if (nnp >= FLIP_MAX_POLYS) return 0;
+                    memcpy(next[nnp], out, c * sizeof(FlipVert));
+                    ncounts[nnp++] = c;
+                }
+            }
+            if (!nnp) return 0;
+            memcpy(polys, next, sizeof(next));
+            memcpy(counts, ncounts, sizeof(ncounts));
+            np = nnp;
+        }
+    }
+    return np > 1 ? np : 0;
+}
+
+/* Emit one (possibly interpolated) vertex, folding flip UVs.
+ * Grows the model arrays (subdivision adds vertices); indices
+ * stay sequential as before. Returns -1 on alloc failure or if
+ * the u16 index space is exhausted. */
+static int flip_emit(SceneModel *sm, u32 *out_v, u32 *cap,
+                     const FlipVert *fv, u8 wrap, int tex_w, int tex_h)
+{
+    if (*out_v >= *cap) {
+        u32 ncap = *cap ? *cap * 2 : 16;
+        if (ncap > 65535) ncap = 65535;
+        if (*out_v >= ncap) return -1;
+        MeshVertex *nv = realloc(sm->verts, ncap * sizeof(MeshVertex));
+        if (!nv) return -1;
+        sm->verts = nv;
+        u16 *ni = realloc(sm->indices, ncap * sizeof(u16));
+        if (!ni) return -1;
+        sm->indices = ni;
+        s8 *nn = realloc(sm->normals, ncap * 3);
+        if (!nn) return -1;
+        sm->normals = nn;
+        u8 *nd = realloc(sm->vert_nodes, ncap);
+        if (!nd) return -1;
+        sm->vert_nodes = nd;
+        *cap = ncap;
+    }
+    u32 o_v = *out_v;
+    MeshVertex *o = &sm->verts[o_v];
+    float pos[3] = { fv->x, fv->y, fv->z };
+    s16 *dst[3] = { &o->x, &o->y, &o->z };
+    for (int i = 0; i < 3; i++) {
+        int q = (int)(pos[i] + (pos[i] >= 0 ? 0.5f : -0.5f));
+        if (q < -32768) q = -32768;
+        if (q > 32767) q = 32767;
+        *dst[i] = (s16)q;
+    }
+    /* uv normalized 4.12 -> texels*16 (mesh.c format). Snap
+     * interpolated boundary verts to the exact integer so the
+     * fold lands on texel edge 1.0, not 1.0-epsilon. */
+    float u = fv->u, w = fv->w;
+    float ru = floorf(u + 0.5f), rw = floorf(w + 0.5f);
+    if (fabsf(u - ru) < 0.0001f) u = ru;
+    if (fabsf(w - rw) < 0.0001f) w = rw;
+    int iu = (int)(u * tex_w * 16.0f);
+    int iw = (int)(w * tex_h * 16.0f);
+    /* DS flip = mirror every period; GS only has repeat, so fold
+     * (triangular wave). Subdivided pieces never cross an integer
+     * line, so folding their endpoints is now exact. */
+    if (wrap & 4) {
+        int period = tex_w * 32;
+        iu %= period; if (iu < 0) iu += period;
+        if (iu > tex_w * 16) iu = period - iu;
+    }
+    if (wrap & 8) {
+        int period = tex_h * 32;
+        iw %= period; if (iw < 0) iw += period;
+        if (iw > tex_h * 16) iw = period - iw;
+    }
+    if (iu < -32768) iu = -32768;
+    if (iu > 32767) iu = 32767;
+    if (iw < -32768) iw = -32768;
+    if (iw > 32767) iw = 32767;
+    o->u = (s16)iu;
+    o->v = (s16)iw;
+    o->r = fv->r; o->g = fv->g; o->b = fv->b; o->a = fv->a;
+    o->flags = fv->flags;
+    sm->normals[o_v * 3] = fv->n[0];
+    sm->normals[o_v * 3 + 1] = fv->n[1];
+    sm->normals[o_v * 3 + 2] = fv->n[2];
+    sm->vert_nodes[o_v] = fv->node;
+    sm->indices[o_v] = (u16)o_v;
+    *out_v = o_v + 1;
+    return 0;
+}
+
 int scene_load(Scene *sc, const void *bufv, u32 size)
 {
     const u8 *buf = (const u8 *)bufv;
@@ -182,7 +376,7 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
     if (!buf || size < HDR_SIZE) return -1;
     if (memcmp(buf, "MK2M", 4) != 0) return -2;
     int version = rd16(buf + 4);
-    if (version != 1 && version != 2) return -3; /* versao */
+    if (version != 1 && version != 2) return -3; /* version */
     u32 num_models = rd32(buf + 12);
     u32 num_materials = rd32(buf + 16);
     u32 num_batches = rd32(buf + 20);
@@ -193,38 +387,71 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
     u32 ofs_textures = rd32(buf + 48);
     u32 ofs_vertices = rd32(buf + 52);
     if (num_models == 0 || num_models > SCENE_MAX_MODELS) return -4;
-    if (ofs_models + num_models * MODEL_SIZE > size) return -5;
-    if (ofs_materials + num_materials * MAT_SIZE > size) return -6;
-    if (ofs_batches + num_batches * BATCH_SIZE > size) return -7;
-    if (ofs_textures + num_textures * TEX_SIZE > size) return -8;
+    /* Bounds sem overflow de u32 (2026-12-22, trava na selecao):
+     * offset+count*tamanho podia dar a volta e passar, e o preview
+     * lia fora do buffer. Count tambem tem teto sadio. */
+    if (num_materials > 4096 || num_batches > 65535 ||
+        num_textures > 1024)
+        return -4;
+    if (ofs_models > size ||
+        num_models * MODEL_SIZE > size - ofs_models) return -5;
+    if (ofs_materials > size ||
+        num_materials * MAT_SIZE > size - ofs_materials) return -6;
+    if (ofs_batches > size ||
+        num_batches * BATCH_SIZE > size - ofs_batches) return -7;
+    if (ofs_textures > size ||
+        num_textures * TEX_SIZE > size - ofs_textures) return -8;
+    if (ofs_vertices > size) return -8;
 
     sc->textures = calloc(num_textures + 1, sizeof(GSTEXTURE));
     if (!sc->textures) return -9;
     sc->texture_count = (int)num_textures;
 
-    /* Textura tem texel transparente? (p/ alpha test/cutout: arvores,
-     * cercas). CLUT RGBA8888, alpha no byte 3 de cada entrada. */
-    u8 *tex_has_alpha0 = calloc(num_textures ? num_textures : 1, 1);
-    if (!tex_has_alpha0) return -9;
+    /* Classe de alpha da textura (frente 20): 0=opaca, 1=cutout
+     * (texel alpha 0, resto opaco: arvores/cercas, alpha test),
+     * 2=semi (algum texel 0<alpha<128: A3I5/A5I3 agua/lava/seta --
+     * no DS o alpha da textura mistura mesmo com material opaco,
+     * entao o range vira ALPHA/blend, nao cutout: com AREF 64 os
+     * texels semi sumiam). CLUT RGBA8888, alpha no byte 3. */
+    u8 *tex_alpha_kind = calloc(num_textures ? num_textures : 1, 1);
+    if (!tex_alpha_kind) return -9;
     for (u32 t = 0; t < num_textures; t++) {
         const u8 *tex = buf + ofs_textures + t * TEX_SIZE;
         u32 clut_off = rd32(tex + 32), clut_size = rd32(tex + 36);
-        if (clut_off + clut_size > size) { free(tex_has_alpha0); return -10; }
-        if (tex[20] == 2) { /* CT32: alpha nos dados */
+        int tw = rd16(tex + 16), th = rd16(tex + 18);
+        if (tw <= 0 || th <= 0 || tw > 1024 || th > 1024 ||
+            (tw & (tw - 1)) || (th & (th - 1)) || tex[20] > 3) {
+            free(tex_alpha_kind); return -10;
+        }
+        if (clut_off > size || clut_size > size - clut_off) {
+            free(tex_alpha_kind); return -10;
+        }
+        if (tex[20] == 2 || tex[20] == 3) { /* CT32/CT16: alpha in the dados */
             u32 data_off = rd32(tex + 24), data_size = rd32(tex + 28);
-            if (data_off + data_size > size) { free(tex_has_alpha0); return -10; }
-            for (u32 i = 3; i < data_size; i += 4) {
-                if (buf[data_off + i] == 0) { tex_has_alpha0[t] = 1; break; }
+            if (data_off > size || data_size > size - data_off) { free(tex_alpha_kind); return -10; }
+            if (tex[20] == 3) { /* front 28: CT16, alpha = bit15 */
+                for (u32 i = 1; i < data_size; i += 2)
+                    if (!(buf[data_off + i] & 0x80)) {
+                        tex_alpha_kind[t] = 1; break;
+                    }
+            } else for (u32 i = 3; i < data_size; i += 4) {
+                u8 a = buf[data_off + i];
+                if (a > 0 && a < 128) { tex_alpha_kind[t] = 2; break; }
+                if (a == 0) tex_alpha_kind[t] = 1;
             }
         } else {
             /* So entradas de CLUT REALMENTE usadas pelos texels:
              * entradas nao usadas com alpha 0 marcavam textura opaca
-             * como cutout (bug da fase 2). */
+             * como cutout (bug da fase 2). PSMT8: a CLUT do arquivo
+             * ja vem em ordem CSM1 (conversor), entao o indice de
+             * paleta i esta na posicao perm(i) do arquivo -- ler a
+             * posicao i direto trocava 8-15<->16-23 e marcava 228
+             * texturas opacas como cutout (culling desligado). */
             u32 data_off = rd32(tex + 24), data_size = rd32(tex + 28);
-            if (data_off + data_size > size) { free(tex_has_alpha0); return -10; }
+            if (data_off > size || data_size > size - data_off) { free(tex_alpha_kind); return -10; }
             u8 used[256];
             memset(used, 0, sizeof(used));
-            if (tex[20] == 1) { /* PSMT4: 2 indices por byte */
+            if (tex[20] == 1) { /* PSMT4: 2 indices by byte */
                 for (u32 i = 0; i < data_size; i++) {
                     used[buf[data_off + i] & 0xF] = 1;
                     used[buf[data_off + i] >> 4] = 1;
@@ -233,10 +460,16 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
                 for (u32 i = 0; i < data_size; i++)
                     used[buf[data_off + i]] = 1;
             }
-            for (u32 i = 0; i < 256 && (i + 1) * 4 <= clut_size; i++)
-                if (used[i] && buf[clut_off + i * 4 + 3] == 0) {
-                    tex_has_alpha0[t] = 1; break;
-                }
+            for (u32 i = 0; i < 256; i++) {
+                if (!used[i]) continue;
+                u32 j = tex[20] == 0
+                    ? ((i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1))
+                    : i; /* PSMT4: CLUT linear */
+                if ((j + 1) * 4 > clut_size) continue;
+                u8 a = buf[clut_off + j * 4 + 3];
+                if (a > 0 && a < 128) { tex_alpha_kind[t] = 2; break; }
+                if (a == 0) tex_alpha_kind[t] = 1;
+            }
         }
     }
 
@@ -260,7 +493,9 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
         u32 batch_count = rd32(m + 76);
         if (vertex_count == 0 || vertex_count > 65535) return -11;
         if (first_batch + batch_count > num_batches) return -12;
-        if (ofs_vertices + (first_vertex + vertex_count) * VERT_SIZE > size)
+        if (first_vertex > 65535 ||
+            (u64)ofs_vertices +
+                (u64)(first_vertex + vertex_count) * VERT_SIZE > size)
             return -13;
 
         sm->verts = malloc(vertex_count * sizeof(MeshVertex));
@@ -275,6 +510,7 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
         if (!sm->verts || !sm->indices || !sm->ranges || !sm->normals ||
             !sm->vert_nodes || !sm->range_ex || !sm->range_mat ||
             !sm->range_tex_w || !sm->range_tex_h) return -14;
+        u32 vert_cap = vertex_count; /* grows with flip subdivision */
 
         /* Batches viram ranges; vertices sao reordenados por batch
          * (o MK2M ja agrupa por material, mas nao garantimos ordem). */
@@ -286,8 +522,12 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
             u32 b_count = rd32(b + 8);
             u32 b_flags = rd32(b + 12);
             if (mat_idx >= num_materials) return -15;
-            if (b_first + b_count > first_vertex + vertex_count &&
-                b_first < first_vertex) return -16;
+            /* Batch tem que caber nos vertices do modelo (antes
+             * b_first gigante passava e lia fora do buffer). */
+            if (b_count > vertex_count ||
+                b_first < first_vertex ||
+                b_first - first_vertex > vertex_count - b_count)
+                return -16;
             const u8 *mat = buf + ofs_materials + mat_idx * MAT_SIZE;
             s16 tex_idx = rds16(mat + 16);
             u8 alpha = mat[18];
@@ -304,11 +544,14 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
             r->index_start = out_v;
             r->index_count = b_count;
             r->texture_id = (tex_idx >= 0 && tex_idx < (s16)num_textures)
-                ? (u16)tex_idx : (u16)num_textures; /* branca */
+                ? (u16)tex_idx : (u16)num_textures; /* white */
             r->flags = 0;
-            if (b_flags & 1 || alpha < 128) r->flags |= MESH_RANGE_ALPHA;
+            if (b_flags & 1 || alpha < 128 ||
+                (tex_idx >= 0 && tex_idx < (s16)num_textures &&
+                 tex_alpha_kind[tex_idx] == 2))
+                r->flags |= MESH_RANGE_ALPHA;
             else if (tex_idx >= 0 && tex_idx < (s16)num_textures &&
-                     tex_has_alpha0[tex_idx])
+                     tex_alpha_kind[tex_idx] == 1)
                 r->flags |= MESH_RANGE_CUTOUT;
             if (cull == 0 || cull == 3) r->flags |= MESH_RANGE_NO_CULL;
             /* Wrap DS (fase 5): antes tudo era REPEAT no GS.
@@ -350,67 +593,86 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
                 sm->range_tex_h[bi] = tex_h;
             }
 
-            for (u32 vi = 0; vi < b_count; vi++) {
-                const u8 *v = buf + ofs_vertices + (b_first + vi) * VERT_SIZE;
-                MeshVertex *o = &sm->verts[out_v];
-                /* qpos u16 -> s16 com origem deslocada (ver abaixo) */
-                o->x = (s16)(rd16(v + 0) - 32768);
-                o->y = (s16)(rd16(v + 2) - 32768);
-                o->z = (s16)(rd16(v + 4) - 32768);
-                /* uv normalizado 4.12 -> texels*16 (formato do mesh.c) */
-                float u = rds16(v + 6) / 4096.0f;
-                float w = rds16(v + 8) / 4096.0f;
-                int iu = (int)(u * tex_w * 16.0f);
-                int iw = (int)(w * tex_h * 16.0f);
-                /* Flip DS = mirror a cada periodo. GS so tem repeat:
-                 * sem dobrar, UV 1,21 da arvore amostava o topo da
-                 * copa na base (faixa verde no pe da arvore). Dobra
-                 * por vertice: aproximacao (sem subdividir o tri no
-                 * ponto de dobra), mas elimina o wrap errado. */
-                if (wrap & 4) {
-                    int period = tex_w * 32;
-                    iu %= period; if (iu < 0) iu += period;
-                    if (iu > tex_w * 16) iu = period - iu;
+            /* Emit triangles, subdividing flip-UV crossings (see
+             * flip_split). Non-crossing triangles emit exactly as
+             * before; a trailing partial triangle (b_count % 3,
+             * not expected) emits verbatim. */
+            for (u32 vi = 0; vi < b_count; ) {
+                int nv = (b_count - vi >= 3) ? 3 : (int)(b_count - vi);
+                FlipVert tri[3];
+                for (int k = 0; k < nv; k++) {
+                    const u8 *v = buf + ofs_vertices +
+                        (b_first + vi + (u32)k) * VERT_SIZE;
+                    FlipVert *fv = &tri[k];
+                    /* qpos u16 -> s16 with source deslocada */
+                    fv->x = (float)(s16)(rd16(v + 0) - 32768);
+                    fv->y = (float)(s16)(rd16(v + 2) - 32768);
+                    fv->z = (float)(s16)(rd16(v + 4) - 32768);
+                    fv->u = rds16(v + 6) / 4096.0f;
+                    fv->w = rds16(v + 8) / 4096.0f;
+                    /* vertex color DS 0..255 -> GS 0..128 (128 =
+                     * neutral; 255 must become 128, not 127) */
+                    fv->r = (u8)((v[18] * 128 + 127) / 255);
+                    fv->g = (u8)((v[19] * 128 + 127) / 255);
+                    fv->b = (u8)((v[20] * 128 + 127) / 255);
+                    fv->a = (u8)((v[21] * alpha + 127) / 255);
+                    fv->flags = rd16(v + 22); /* COLOR/NORMAL */
+                    fv->n[0] = (s8)v[10];
+                    fv->n[1] = (s8)v[11];
+                    fv->n[2] = (s8)v[12];
+                    fv->node = v[13]; /* node+1 (phase 6) */
                 }
-                if (wrap & 8) {
-                    int period = tex_h * 32;
-                    iw %= period; if (iw < 0) iw += period;
-                    if (iw > tex_h * 16) iw = period - iw;
+                vi += (u32)nv;
+                static FlipVert polys[FLIP_MAX_POLYS][12];
+                static int counts[FLIP_MAX_POLYS];
+                int np = nv == 3 && (wrap & 12)
+                    ? flip_split(tri, wrap, polys, counts) : 0;
+                if (!np) {
+                    for (int k = 0; k < nv; k++)
+                        if (flip_emit(sm, &out_v, &vert_cap, &tri[k],
+                                      wrap, tex_w, tex_h) != 0)
+                            return -14;
+                } else {
+                    for (int pi = 0; pi < np; pi++)
+                        for (int k = 1; k + 1 < counts[pi]; k++) {
+                            const FlipVert *fan[3] = {
+                                &polys[pi][0], &polys[pi][k],
+                                &polys[pi][k + 1] };
+                            /* clipping at a vertex on the line
+                             * yields degenerate fan tris; drop
+                             * any with a repeated corner */
+                            int degen = 0;
+                            for (int a = 0; a < 3 && !degen; a++)
+                                for (int b = a + 1; b < 3; b++)
+                                    if (fan[a]->x == fan[b]->x &&
+                                        fan[a]->y == fan[b]->y &&
+                                        fan[a]->z == fan[b]->z &&
+                                        fan[a]->u == fan[b]->u &&
+                                        fan[a]->w == fan[b]->w)
+                                        degen = 1;
+                            if (degen) continue;
+                            for (int j = 0; j < 3; j++)
+                                if (flip_emit(sm, &out_v, &vert_cap,
+                                              fan[j], wrap, tex_w,
+                                              tex_h) != 0)
+                                    return -14;
+                        }
                 }
-                if (iu < -32768) iu = -32768;
-                if (iu > 32767) iu = 32767;
-                if (iw < -32768) iw = -32768;
-                if (iw > 32767) iw = 32767;
-                o->u = (s16)iu;
-                o->v = (s16)iw;
-                /* cor do vertice DS 0..255 -> GS 0..128 (128 = neutro;
-                 * 255 tem que virar 128, nao 127: >>1 escurecia tudo) */
-                o->r = (u8)((v[18] * 128 + 127) / 255);
-                o->g = (u8)((v[19] * 128 + 127) / 255);
-                o->b = (u8)((v[20] * 128 + 127) / 255);
-                o->a = (u8)((v[21] * alpha + 127) / 255);
-                o->flags = rd16(v + 22); /* fase 7: COLOR/NORMAL */
-                sm->normals[out_v * 3] = (s8)v[10];
-                sm->normals[out_v * 3 + 1] = (s8)v[11];
-                sm->normals[out_v * 3 + 2] = (s8)v[12];
-                sm->vert_nodes[out_v] = v[13]; /* no+1 (fase 6) */
-                sm->indices[out_v] = (u16)out_v;
-                out_v++;
             }
-            /* Material "so tras" (cull front): inverte o winding p/
+            r->index_count = out_v - r->index_start;
+            /* Material "back only" (cull front): inverte o winding p/
              * o backface culling do renderer nao comer a face visivel. */
             if (cull == 2) {
-                for (u32 i = r->index_start; i + 2 < r->index_start + b_count; i += 3) {
+                for (u32 i = r->index_start; i + 2 < r->index_start + r->index_count; i += 3) {
                     u16 tmp = sm->indices[i + 1];
                     sm->indices[i + 1] = sm->indices[i + 2];
                     sm->indices[i + 2] = tmp;
                 }
             }
         }
-        if (out_v != vertex_count) {
-            /* batches nao cobrem todos os vertices: usa so o coberto */
-            vertex_count = out_v;
-        }
+        /* Emitted count: batches may cover only part of the file
+         * vertices, and flip subdivision adds vertices. */
+        vertex_count = out_v;
 
         Mesh *mesh = &sm->mesh;
         memset(mesh, 0, sizeof(*mesh));
@@ -431,9 +693,30 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
         }
         mesh->scale = pos_scale;
         if (build_chunks(sm) != 0) return -17;
+        /* Frente 10: centros das rodas do modelo kart_tire_* (no
+         * por vertice 1..4) p/ giro/esterco em scene_draw_kart_ex2. */
+        sm->tire_wheels = 0;
+        if (strncmp(sm->name, "kart_tire_", 10) == 0) {
+            float sum[4][3] = {{0}};
+            int cnt[4] = {0};
+            for (u32 vi = 0; vi < vertex_count; vi++) {
+                int node = sm->vert_nodes[vi] - 1;
+                if (node < 0 || node > 3) continue;
+                sum[node][0] += mesh->origin[0] + sm->verts[vi].x * pos_scale;
+                sum[node][1] += mesh->origin[1] + sm->verts[vi].y * pos_scale;
+                sum[node][2] += mesh->origin[2] + sm->verts[vi].z * pos_scale;
+                cnt[node]++;
+            }
+            for (int w = 0; w < 4; w++) {
+                if (!cnt[w]) continue;
+                for (int a = 0; a < 3; a++)
+                    sm->tire_center[w][a] = sum[w][a] / cnt[w];
+                if (w + 1 > sm->tire_wheels) sm->tire_wheels = w + 1;
+            }
+        }
         sc->total_tris += vertex_count / 3;
 
-        if (!(sm->flags & 1) && !(sm->flags & 4)) { /* bounds sem skybox/MapObj */
+        if (!(sm->flags & 1) && !(sm->flags & 4)) { /* bounds without skybox/MapObj */
             if (first_bounds) {
                 for (int i = 0; i < 3; i++) {
                     sc->bounds_min[i] = bmin[i];
@@ -448,7 +731,7 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
             }
         }
     }
-    free(tex_has_alpha0);
+    free(tex_alpha_kind);
     if (version >= 2 && size >= 96) {
         u32 ofs_anim = rd32(buf + 64);
         u32 n_na = rd32(buf + 68), n_ma = rd32(buf + 72);
@@ -463,10 +746,10 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
                 SceneNodeAnim *na = &sc->node_anims[sc->node_anim_count];
                 memcpy(na->name, rec, 16); na->name[16] = 0;
                 na->frames = (int)f1; na->nodes = (int)f2;
-                na->format = (int)f4; /* fase 11: 0=f32, 1=s16 */
+                na->format = (int)f4; /* phase 11: 0=f32, 1=s16 */
                 na->owned = 0;
                 na->scale_rot = na->scale_trans = 1.0f;
-                /* teto anti-overflow: maior anim real = 648f x 17 nos */
+                /* cap anti-overflow: larger anim real = 648f x 17 in the */
                 if (f1 == 0 || f2 == 0 || f1 > 8192 || f2 > 256 ||
                     na->format > SCENE_ANIM_FMT_S16)
                     continue;
@@ -542,8 +825,6 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
     }
     sc->model_count = (int)num_models;
     sc->valid = 1;
-    printf("MKDS-PS2: cena MK2M: %u modelos, %u texturas, %u triangulos\n",
-           num_models, num_textures, sc->total_tris);
     return 0;
 }
 
@@ -553,9 +834,16 @@ int scene_load(Scene *sc, const void *bufv, u32 size)
  * ponteiro. Sem guarda, a textura ficava com Vram=0 = inicio do
  * framebuffer: amostragem de lixo na tela. Orcamento real em
  * 640x448: 2 framebuffers CT32 + Z16 = 2.867.200 B, sobram
- * 1.327.104 B p/ texturas; a pior pista (t04 Desert Hills) pede
- * ~891 KB + 8 karts ~72 KB + piloto/contagem/fonte/HUD -- perto
- * do teto, e bundles de menu acumulados sem vram_clear estouram
+ * 1.327.104 B p/ texturas. ATENCAO (frente 28): gsKit_texture_size
+ * NAO e bytes crus, e footprint em blocos GS de 256 B com minimo
+ * de pagina: PSMT8 32x32 = 8192 + CLUT 16x16 CT32 = 8192 (16 KB
+ * p/ 1024 texels) e kart custava ~51 KB de VRAM, nao ~9,6 KB --
+ * a corrida na pior pista estourava (~110% sem HUD/fonte) e a
+ * guarda abaixo trocava textura tardia pela branca em silencio.
+ * Frente 28 (upscale.py): formato de menor footprint
+ * (CT16 gs_format=3 onde alpha binario, cor 555 do DS) + upscale-limpo
+ * seletivo; pior corrida ~82% sem HUD/fonte. Bundles de menu
+ * acumulados sem vram_clear ainda estouram
  * facil. Agora: branca sobe PRIMEIRO e textura que nao cabe vira
  * a branca (cor do vertice, degradacao localizada) com printf
  * nomeando quantas; nunca Vram=0 silencioso. */
@@ -574,6 +862,19 @@ int scene_upload_textures(Scene *sc, GSGLOBAL *gs, const void *bufv)
     u32 ofs_textures = rd32(buf + 48);
     u32 total = 0;
     int overflow = 0;
+#ifndef SHIM_GSKIT_H
+    /* Frente 28: CT16 expande alpha de 1 bit via TEXA (bit0->TA0,
+     * bit1->TA1). Fixa TA0=0, AEM=0, TA1=128 (opaco GS) p/ nao
+     * depender do reset/init: cutout AREF 64 e blend veem o mesmo
+     * alpha 0/128 do CT32 antigo. Nao afeta CLUT/CT32. */
+    {
+        u64 *p_data = gsKit_heap_alloc(gs, 1, 16, GIF_AD);
+        *p_data++ = GIF_TAG_AD(1);
+        *p_data++ = GIF_AD;
+        *p_data++ = GS_SETREG_TEXA(0, 0, 128);
+        *p_data++ = GS_TEXA;
+    }
+#endif
     /* Textura branca 8x8 CT32 (material sem textura: cor do
      * vertice) PRIMEIRO: e' o fallback de overflow (fase 15D).
      * Branca de verdade: RGB 255 (modula vertice/128 sem
@@ -595,28 +896,30 @@ int scene_upload_textures(Scene *sc, GSGLOBAL *gs, const void *bufv)
     for (int t = 0; t < sc->texture_count; t++) {
         const u8 *tex = buf + ofs_textures + t * TEX_SIZE;
         int w = rd16(tex + 16), h = rd16(tex + 18);
-        u8 gs_format = tex[20]; /* 0=PSMT8, 1=PSMT4, 2=CT32 (sem perda de paleta) */
+        u8 gs_format = tex[20]; /* 0=PSMT8 1=PSMT4 2=CT32 3=CT16 (front 28) */
         u32 data_off = rd32(tex + 24);
         u32 clut_off = rd32(tex + 32);
         GSTEXTURE *gt = &sc->textures[t];
         memset(gt, 0, sizeof(*gt));
         gt->Width = w;
         gt->Height = h;
-        gt->PSM = (gs_format == 1) ? GS_PSM_T4 : (gs_format == 2) ? GS_PSM_CT32 : GS_PSM_T8;
+        gt->PSM = (gs_format == 1) ? GS_PSM_T4 : (gs_format == 2) ? GS_PSM_CT32
+            : (gs_format == 3) ? GS_PSM_CT16 : GS_PSM_T8;
         gt->ClutPSM = GS_PSM_CT32;
-        gt->ClutStorageMode = 0; /* CSM1: CLUT PSMT8 ja vem swizzlada */
-        gt->Filter = GS_FILTER_NEAREST; /* DS usa nearest: bilinear
-            sem mipmap borrava perto e cintilava longe (fase 14) */
+        gt->ClutStorageMode = 0; /* CSM1: CLUT PSMT8 already comes swizzlada */
+        gt->Filter = GS_FILTER_NEAREST; /* DS uses nearest: bilinear
+            without mipmap borrava near e cintilava far (phase 14) */
         gt->Mem = (u32 *)(buf + data_off);
         gt->Clut = (u32 *)(buf + clut_off);
         u32 data_bytes = gsKit_texture_size(w, h, gt->PSM);
-        u32 clut_bytes = (gt->PSM == GS_PSM_CT32) ? 0
+        u32 clut_bytes = (gt->PSM == GS_PSM_CT32 ||
+                          gt->PSM == GS_PSM_CT16) ? 0
             : (gt->PSM == GS_PSM_T8)
             ? gsKit_texture_size(16, 16, GS_PSM_CT32)
             : gsKit_texture_size(8, 2, GS_PSM_CT32);
         if (vram_would_overflow(gs, data_bytes + clut_bytes)) {
             overflow++;
-            *gt = *wt; /* branca: nunca amostrar o framebuffer */
+            *gt = *wt; /* white: never amostrar o framebuffer */
             continue;
         }
         gt->Vram = gsKit_vram_alloc(gs, data_bytes, GSKIT_ALLOC_USERBUFFER);
@@ -631,10 +934,6 @@ int scene_upload_textures(Scene *sc, GSGLOBAL *gs, const void *bufv)
         total += data_bytes + clut_bytes;
     }
     sc->vram_bytes = total;
-    printf("MKDS-PS2: texturas na VRAM: %u bytes (%d texturas, "
-           "ponteiro %u/%u, overflow %d)\n",
-           total, sc->texture_count, gs->CurrentPointer,
-           VRAM_TOTAL_BYTES, overflow);
     return overflow ? -overflow : (int)total;
 }
 
@@ -708,9 +1007,17 @@ static int name_equals_ci(const char *name, const char *want)
  * scene_draw_node_anim e pelo desenho de instancias MapObj. */
 static SceneNodeAnim *find_model_node_anim(Scene *sc, const char *model)
 {
+    /* Cache do ultimo (fps30): instancias do mesmo MapObj
+     * repetem a busca por frame. Validado pelo nome. */
+    static Scene *c_sc; static int c_idx = -1;
+    if (c_sc == sc && c_idx >= 0 && c_idx < sc->node_anim_count &&
+        name_equals_ci(sc->node_anims[c_idx].name, model))
+        return &sc->node_anims[c_idx];
     for (int i = 0; i < sc->node_anim_count; i++)
-        if (name_equals_ci(sc->node_anims[i].name, model))
+        if (name_equals_ci(sc->node_anims[i].name, model)) {
+            c_sc = sc; c_idx = i;
             return &sc->node_anims[i];
+        }
     return NULL;
 }
 
@@ -761,7 +1068,7 @@ static void draw_mapobj_instances_impl(Scene *sc, GSGLOBAL *gs,
                                  const float *scales_xyz, int count,
                                  float scale)
 {
-    int frame = mapobj_auto_frame++;
+    int frame = mapobj_auto_frame; mapobj_auto_frame += 2; /* fps30: render 30, anim 60 */
     for (int i = 0; i < sc->model_count; i++) {
         SceneModel *sm = &sc->models[i];
         if (!(sm->flags & 4)) continue;
@@ -808,10 +1115,10 @@ static void draw_mapobj_instances_impl(Scene *sc, GSGLOBAL *gs,
                      - dz * cam->right[2];
             float cy = -dx * cam->up[0] - dy * cam->up[1]
                      - dz * cam->up[2];
-            float focal = (cam->height * 0.5f) /
-                tanf(cam->fov_y_deg * 0.5f * 3.14159265f / 180.0f);
-            float tan_x = (cam->width * 0.5f + 32.0f) / focal;
-            float tan_y = (cam->height * 0.5f + 32.0f) / focal;
+            float tan_x = (cam->width * 0.5f + 32.0f) /
+                          mesh_focal_x(cam);
+            float tan_y = (cam->height * 0.5f + 32.0f) /
+                          mesh_focal_y(cam);
             if (cz > 0.0f && (cx > tan_x * cz + r || cx < -tan_x * cz - r ||
                               cy > tan_y * cz + r || cy < -tan_y * cz - r))
                 continue;
@@ -961,7 +1268,7 @@ const SceneMapObjKind *scene_mapobj_kind_info(int kind)
 /* Integral do perfil de velocidade rotary (rotary_state.c): rampa
  * de subida R frames (fracao 0->1), constante S, rampa de descida
  * R, pausa P, e inverte o sentido. settings[1]=0 com R=P=0 e o
- * caso "constante p/ sempre" (rotary_room/second_hand: o estado
+ * caso "constant forever" (rotary_room/second_hand: o estado
  * steady so sai se steadyFrameCount != 0). Retorna graus. */
 float scene_mapobj_rotary_angle_deg(const s16 settings[8], int frame)
 {
@@ -980,7 +1287,7 @@ float scene_mapobj_rotary_angle_deg(const s16 settings[8], int frame)
         float t = frame - cycle * (float)(int)(frame / cycle);
         float sign = 1.0f;
         if (t >= half) { t -= half; sign = -1.0f; }
-        float integ; /* frames equivalentes a velocidade cheia */
+        float integ; /* frames equivalentes a speed full */
         if (t < r)
             integ = t * t / (2.0f * r);
         else if (t < r + s)
@@ -990,7 +1297,7 @@ float scene_mapobj_rotary_angle_deg(const s16 settings[8], int frame)
             integ = 0.5f * r + s + u - u * u / (2.0f * r);
         } else
             integ = r + s;
-        /* metades completas se cancelam (ida e volta) */
+        /* metades completas if cancelam (ida e lap) */
         deg = sign * apf * integ;
     }
     return deg * (360.0f / 65536.0f);
@@ -1057,7 +1364,7 @@ static float dram_angle_deg(const s16 settings[8], int frame, int index)
     float delay = settings[3] > 0 ? settings[3] : 0;
     float ramp = settings[2] > 0 ? settings[2] : 0;
     float steady = settings[1] > 0 ? settings[1] : 0;
-    /* angulo por ciclo (u16) sem o alinhamento + folga do align */
+    /* angle by ciclo (u16) without o alinhamento + folga do align */
     float cycle_angle = apf * (ramp + steady);
     float align_step = 0x96; /* DRAM_MIN_ANGLE_STEP u16/frame */
     float rem = 0x1999 - (float)((int)cycle_angle % 0x1999);
@@ -1086,7 +1393,7 @@ static float dram_angle_deg(const s16 settings[8], int frame, int index)
         }
     }
     float total = cycles * (cycle_angle + rem) + apf * integ;
-    /* DrawDram usa RotX(-angleX) */
+    /* DrawDram uses RotX(-angleX) */
     return -total * (360.0f / 65536.0f);
 }
 
@@ -1113,11 +1420,22 @@ static SceneModel *find_mapobj_model(Scene *sc, const char *name,
                                      int nth)
 {
     if (!name) return NULL;
+    int nth_orig = nth;
+    /* Cache do ultimo (fps30): instancias do mesmo kind repetem
+     * a varredura de modelos por frame. Validado nome+flags. */
+    static Scene *c_sc; static SceneModel *c_sm; static int c_nth;
+    if (c_sc == sc && c_nth == nth && c_sm &&
+        c_sm >= sc->models && c_sm < sc->models + sc->model_count &&
+        (c_sm->flags & 4) && name_equals_ci(c_sm->name, name))
+        return c_sm;
     for (int i = 0; i < sc->model_count; i++) {
         SceneModel *sm = &sc->models[i];
         if (!(sm->flags & 4)) continue;
         if (!name_equals_ci(sm->name, name)) continue;
-        if (nth-- == 0) return sm;
+        if (nth-- == 0) {
+            c_sc = sc; c_sm = sm; c_nth = nth_orig;
+            return sm;
+        }
     }
     return NULL;
 }
@@ -1164,10 +1482,8 @@ static int mapobj_visible(const MeshCamera *cam, const float pos[3],
     float cx = -dx * cam->right[0] - dy * cam->right[1] -
                dz * cam->right[2];
     float cy = -dx * cam->up[0] - dy * cam->up[1] - dz * cam->up[2];
-    float focal = (cam->height * 0.5f) /
-        tanf(cam->fov_y_deg * 0.5f * 3.14159265f / 180.0f);
-    float tan_x = (cam->width * 0.5f + 32.0f) / focal;
-    float tan_y = (cam->height * 0.5f + 32.0f) / focal;
+    float tan_x = (cam->width * 0.5f + 32.0f) / mesh_focal_x(cam);
+    float tan_y = (cam->height * 0.5f + 32.0f) / mesh_focal_y(cam);
     if (cz > 0.0f && (cx > tan_x * cz + radius ||
                       cx < -tan_x * cz - radius ||
                       cy > tan_y * cz + radius ||
@@ -1227,7 +1543,7 @@ static void draw_mapobj_water(Scene *sc, GSGLOBAL *gs,
     const struct { int kind; float high, low, radius_a, radius_c,
                    offset_deg; int cycle, hold_high, hold_low; }
         *wp = found;
-    /* altura: seno com pausa no topo/fundo (4 estados do DS) */
+    /* height: seno with pause no topo/fundo (4 states do DS) */
     float mid = (wp->high + wp->low) * 0.5f;
     float amp = (wp->high - wp->low) * 0.5f;
     float total = wp->cycle + wp->hold_high + wp->hold_low;
@@ -1248,7 +1564,7 @@ static void draw_mapobj_water(Scene *sc, GSGLOBAL *gs,
         phase = 0.75f + (t - quarter - wp->hold_high -
                          wp->cycle * 0.5f - wp->hold_low) / wp->cycle;
     float height = mid + amp * sinf(phase * 2.0f * 3.14159265f);
-    /* circulo: angulo avanca heightAnglePerFrame>>2 por frame */
+    /* circle: angle advances heightAnglePerFrame>>2 by frame */
     float circle = frame * (2.0f * 3.14159265f / wp->cycle) * 0.25f;
     /* A primeiro (mDrawModelAFirst=1 nos 5 kinds), depois C.
      * mini_stage3: A e C tem o mesmo nome truncado no bundle
@@ -1294,7 +1610,7 @@ void scene_draw_mapobj_kind(Scene *sc, GSGLOBAL *gs,
         /* gear 203: settings[5]==0 -> gear_white (InitRotary) */
         if (kind == 203 && in->settings[5] == 0)
             model_name = info->model2;
-        /* fase 17 STATE: parte seleciona o modelo */
+        /* phase 17 STATE: parte seleciona o model */
         if (info->mode == SCENE_MAPOBJ_STATE) {
             if (in->part == 1 && info->model2)
                 model_name = info->model2;
@@ -1399,9 +1715,30 @@ void scene_draw_model(Scene *sc, GSGLOBAL *gs, int model_idx,
               sc->textures, stats);
 }
 
-void scene_draw_kart_ex(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
-                        const MeshCamera *cam, MeshStats *stats, float dist,
-                        int skip_driver)
+/* Frente 10: delta de no de uma roda: T(centro)*RotY(esterco,
+ * so' frente z>0)*RotX(giro)*T(-centro), em coords locais do
+ * modelo (nariz +Z, eixo da roda X, esquerda +X: RotY positivo
+ * vira a roda p/ esquerda, RotX positivo rola p/ frente). */
+static void tire_node_delta(const float c[3], float spin, float steer,
+                            MeshMat34 *out)
+{
+    float cs = cosf(spin), sn = sinf(spin);
+    float cy = cosf(steer), sy = sinf(steer);
+    /* R = RotY * RotX */
+    float r[3][3] = {
+        { cy, sy * sn, sy * cs },
+        { 0.0f, cs, -sn },
+        { -sy, cy * sn, cy * cs } };
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) out->m[i][j] = r[i][j];
+        out->m[i][3] = c[i] - (r[i][0] * c[0] + r[i][1] * c[1] +
+                               r[i][2] * c[2]);
+    }
+}
+
+void scene_draw_kart_ex2(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
+                         const MeshCamera *cam, MeshStats *stats, float dist,
+                         int skip_driver, float tire_spin, float tire_steer)
 {
     if (dist > 260.0f) return; /* <6 px: nem transforma */
     /* Kart+piloto (fase 8): forcamento proprio do SetKartModelsFog-
@@ -1420,12 +1757,37 @@ void scene_draw_kart_ex(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
              * modelo inteiro (109 de 290 tris do Mario). skip_driver:
              * jogador desenha o P_* animado em vez do E_* estatico. */
             if (sm->name[0] == 'E' && sm->name[1] == '_' &&
-                (skip_driver || dist > 110.0f))
+                (skip_driver || dist > 75.0f))
                 continue;
+            /* Front 10: pneu redondo with giro/esterco; far not
+             * draws (LOD, see scene.h). */
+            if (sm->tire_wheels > 0) {
+                if (dist > 75.0f) continue;
+                static MeshMat34 tire_mats[4];
+                for (int w = 0; w < 4; w++)
+                    tire_node_delta(sm->tire_center[w], tire_spin,
+                                    sm->tire_center[w][2] > 0.0f
+                                        ? tire_steer : 0.0f,
+                                    &tire_mats[w]);
+                sm->mesh.node_mats = tire_mats;
+                sm->mesh.node_count = 4;
+                mesh_draw(gs, &sm->mesh, model, cam, sc->textures, stats);
+                sm->mesh.node_mats = NULL;
+                sm->mesh.node_count = 0;
+                continue;
+            }
             mesh_draw(gs, &sm->mesh, model, cam, sc->textures, stats);
         }
     }
     mesh_env_set_fog_force(prev_force);
+}
+
+void scene_draw_kart_ex(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
+                        const MeshCamera *cam, MeshStats *stats, float dist,
+                        int skip_driver)
+{
+    scene_draw_kart_ex2(sc, gs, model, cam, stats, dist, skip_driver,
+                        0.0f, 0.0f);
 }
 
 void scene_draw_kart(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
@@ -1434,10 +1796,74 @@ void scene_draw_kart(Scene *sc, GSGLOBAL *gs, const MeshMat34 *model,
     scene_draw_kart_ex(sc, gs, model, cam, stats, dist, 0);
 }
 
+/* Frente 10: cores de material kart/piloto (ver scene.h).
+ * kartcrsmat.bin (KartModelMainA): 50 registros diff/amb/spec/emi
+ * 555 por COURSE_ID (indice = course_id-1, karts.c:843); spec e'
+ * 0 em todos. So' os registros que fogem do padrao vao na tabela:
+ * padrao amb 0x1ce7 (7,7,7), diff branco, emi 0x2108 (8,8,8);
+ * excecoes medidas na ROM europeia abaixo. */
+static void set_material_colors555(Scene *sc, u16 diff, u16 amb, u16 emi)
+{
+    if (!sc) return;
+    for (int mi = 0; mi < sc->model_count; mi++) {
+        SceneModel *sm = &sc->models[mi];
+        for (u32 ri = 0; ri < sm->mesh.range_count; ri++) {
+            MeshRangeEx *ex = &sm->range_ex[ri];
+            ex->diffuse[0] = (u8)((diff & 31) * 128 / 31);
+            ex->diffuse[1] = (u8)(((diff >> 5) & 31) * 128 / 31);
+            ex->diffuse[2] = (u8)(((diff >> 10) & 31) * 128 / 31);
+            ex->ambient[0] = (u8)((amb & 31) * 128 / 31);
+            ex->ambient[1] = (u8)(((amb >> 5) & 31) * 128 / 31);
+            ex->ambient[2] = (u8)(((amb >> 10) & 31) * 128 / 31);
+            ex->emission[0] = (u8)((emi & 31) * 128 / 31);
+            ex->emission[1] = (u8)(((emi >> 5) & 31) * 128 / 31);
+            ex->emission[2] = (u8)(((emi >> 10) & 31) * 128 / 31);
+            ex->specular[0] = ex->specular[1] = ex->specular[2] = 0;
+        }
+    }
+}
+
+void scene_set_kart_course_colors(Scene *sc, int course_id)
+{
+    /* record = course_id-1 (0..49); outside disso, default */
+    int rec = course_id - 1;
+    u16 diff = 0x7fff, amb = 0x1ce7, emi = 0x2108;
+    if (rec == 0) amb = 0x294c;                    /* (12,10,10) */
+    else if (rec == 9) amb = 0x318c;               /* (12,12,12) */
+    else if (rec == 15) {                          /* track dark */
+        diff = 0x7a8b; amb = 0x7ce5; emi = 0x4528;
+    }
+    set_material_colors555(sc, diff, amb, emi);
+}
+
+void scene_set_kart_menu_colors(Scene *sc)
+{
+    /* KART_MODEL_COLORS_MENU (karts.c): diff branco, amb 0x14a5
+     * (5,5,5), emi 0x2108 (8,8,8), spec 0. */
+    set_material_colors555(sc, 0x7fff, 0x14a5, 0x2108);
+}
+
+void scene_set_texture_filter(Scene *sc, int linear)
+{
+    if (!sc || !sc->textures) return;
+    for (int t = 0; t < sc->texture_count; t++)
+        sc->textures[t].Filter = linear ? GS_FILTER_LINEAR
+                                        : GS_FILTER_NEAREST;
+}
+
 int scene_find_node_anim(const Scene *sc, const char *name)
 {
+    /* Cache do ultimo (fps30): piloto/countdown buscam o mesmo
+     * nome todo frame. Validado pelo nome na entrada. */
+    static const Scene *c_sc; static int c_idx = -1;
+    if (c_sc == sc && c_idx >= 0 && c_idx < sc->node_anim_count &&
+        strcmp(sc->node_anims[c_idx].name, name) == 0)
+        return c_idx;
     for (int i = 0; i < sc->node_anim_count; i++)
-        if (strcmp(sc->node_anims[i].name, name) == 0) return i;
+        if (strcmp(sc->node_anims[i].name, name) == 0) {
+            c_sc = sc; c_idx = i;
+            return i;
+        }
     return -1;
 }
 
@@ -1502,15 +1928,22 @@ int scene_find_boss_anim(const Scene *sc, int kind, int script)
     const char *name = scene_boss_anim_name(kind, script);
     int idx = name ? scene_find_node_anim(sc, name) : -1;
     if (idx >= 0) return idx;
-    idx = scene_find_node_anim(sc, "anim"); /* asset antigo (1 anim) */
+    idx = scene_find_node_anim(sc, "anim"); /* asset old (1 anim) */
     if (idx >= 0) return idx;
     return sc->node_anim_count > 0 ? 0 : -1;
 }
 
 int scene_find_mat_anim(const Scene *sc, const char *name)
 {
+    static const Scene *c_sc; static int c_idx = -1;
+    if (c_sc == sc && c_idx >= 0 && c_idx < sc->mat_anim_count &&
+        strcmp(sc->mat_anims[c_idx].name, name) == 0)
+        return c_idx;
     for (int i = 0; i < sc->mat_anim_count; i++)
-        if (strcmp(sc->mat_anims[i].name, name) == 0) return i;
+        if (strcmp(sc->mat_anims[i].name, name) == 0) {
+            c_sc = sc; c_idx = i;
+            return i;
+        }
     return -1;
 }
 
@@ -1576,7 +2009,7 @@ void scene_draw_node_anim(Scene *sc, GSGLOBAL *gs, int model_idx,
         int fr = frame;
         if (fr < 0) fr = 0;
         if (fr >= na->frames) fr = na->frames - 1;
-        apply_node_anim(sm, na, fr); /* fr ja clampado: loop = clamp */
+        apply_node_anim(sm, na, fr); /* fr already clampado: loop = clamp */
     }
     mesh_draw(gs, &sm->mesh, model, cam, sc->textures, stats);
     clear_node_anim(sm);
@@ -1586,19 +2019,27 @@ void scene_draw_preview(Scene *sc, GSGLOBAL *gs, float yaw,
                         float rect_x, float rect_y, float rect_w,
                         float rect_h, float scale, MeshStats *stats)
 {
-    if (!sc->valid || rect_w <= 0.0f || rect_h <= 0.0f) return;
+    if (!sc->valid || rect_w <= 0.0f || rect_h <= 0.0f ||
+        !(scale > 0.0f))
+        return;
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(sc->bounds_min[i]) ||
+            !isfinite(sc->bounds_max[i]) ||
+            sc->bounds_max[i] < sc->bounds_min[i])
+            return; /* bounds invalidos: without preview, without NaN no GS */
     float ex = (sc->bounds_max[0] - sc->bounds_min[0]) * scale;
     float ey = (sc->bounds_max[1] - sc->bounds_min[1]) * scale;
     float ez = (sc->bounds_max[2] - sc->bounds_min[2]) * scale;
     float center[3];
     for (int i = 0; i < 3; i++)
         center[i] = (sc->bounds_min[i] + sc->bounds_max[i]) * 0.5f * scale;
-    /* Raio horizontal ao girar em Y + meia altura. */
+    /* Radius horizontal to the girar in Y + meia altura. */
     float rx = 0.5f * sqrtf(ex * ex + ez * ez);
     float ry = 0.5f * ey;
     float fov = 42.0f;
     float focal = 224.0f / tanf(fov * 0.5f * 3.14159265f / 180.0f);
-    float dist_x = focal * rx / (rect_w * 0.5f * 0.92f);
+    /* focal_x = focal_y*1,0714 (PAR, see mesh.h) */
+    float dist_x = focal * 1.0714286f * rx / (rect_w * 0.5f * 0.92f);
     float dist_y = focal * ry / (rect_h * 0.5f * 0.92f);
     float dist = dist_x > dist_y ? dist_x : dist_y;
     if (dist < ry * 3.0f) dist = ry * 3.0f;
@@ -1614,13 +2055,13 @@ void scene_draw_preview(Scene *sc, GSGLOBAL *gs, float yaw,
     cam.center_y = rect_y + rect_h * 0.5f;
     cam.clip_x0 = rect_x; cam.clip_x1 = rect_x + rect_w;
     cam.clip_y0 = rect_y; cam.clip_y1 = rect_y + rect_h;
-    /* Olho de frente/lado, levemente acima; alvo = centro (origem). */
+    /* Olho of frente/lado, levemente above; target = center (source). */
     float eye[3] = { sinf(0.6f) * dist, ry * 0.55f, cosf(0.6f) * dist };
     float target[3] = { 0.0f, 0.0f, 0.0f };
     const float up[3] = { 0.0f, 1.0f, 0.0f };
     mesh_camera_look_at(&cam, eye, target, up);
 
-    /* Modelo girando com o centro dos bounds na origem. */
+    /* Model turning with o center of the bounds in the origem. */
     float pos[3] = { 0.0f, 0.0f, 0.0f };
     MeshMat34 m;
     mesh_mat_yaw_pos(&m, yaw, pos);
@@ -1659,7 +2100,7 @@ void scene_free(Scene *sc)
     memset(sc, 0, sizeof(*sc));
 }
 
-/* ---- Cerimonia Award dirigindo (fase 9 frente C, ver scene.h) ---- */
+/* ---- Cerimonia Award dirigindo (phase 9 front C, see scene.h) ---- */
 /* Rotas EPAT do course_map.nkm do Award (ROM europeia): inicio,
  * contagem e rotas seguintes. Rota 0 bifurca p/ 1/2/3 (o indice
  * escolhido e o rank, AdvanceAwardPointLinkCursor), as tres
@@ -1727,11 +2168,11 @@ void scene_award_kart_init(SceneAwardKart *kart, int rank,
     kart->pos[0] = start_pos[rank][0];
     kart->pos[1] = start_pos[rank][1];
     kart->pos[2] = start_pos[rank][2];
-    kart->yaw = -1.5707963f; /* KTPS 90 graus, convencao race.h */
+    kart->yaw = -1.5707963f; /* KTPS 90 degrees, convencao race.h */
     kart->move_yaw = kart->yaw;
     kart->speed = base_speed; /* InitKartAiRaceSpeedLimit (Award) */
     kart->link = 0;
-    kart->prev_link = SCENE_AWARD_POINTS - 1; /* ultimo da rota 4 */
+    kart->prev_link = SCENE_AWARD_POINTS - 1; /* last of the route 4 */
     kart->rank = rank;
     kart->anim = 0;
 }
@@ -1770,7 +2211,7 @@ void scene_award_kart_step(const SceneAwardPath *path,
              * passa (mDriftStartRandomLimit = 1,0 no Award). */
             int dv = path->values[link][0];
             if (dv == 5 && kart->drift_dir != 0) {
-                kart->drift_dir = 0; /* RELEASE_PENDING -> fim */
+                kart->drift_dir = 0; /* RELEASE_PENDING -> end */
                 kart->drift_frames = 0;
             } else if (dv >= 1 && dv <= 4 && kart->drift_dir == 0 &&
                        !kart->hopping &&
@@ -1801,7 +2242,7 @@ void scene_award_kart_step(const SceneAwardPath *path,
      * kart (AdvanceKartAiAlongLinks: frame % 8 == indice). */
     float tx = path->pos[link][0] - kart->pos[0];
     float tz = path->pos[link][2] - kart->pos[2];
-    float desired = atan2f(-tx, -tz); /* frente = (-sin,-cos) */
+    float desired = atan2f(-tx, -tz); /* front = (-sin,-cos) */
     /* Heading da IA sobre a direcao do movimento; no drift o
      * original mira com mTurnedForward (AdvanceAwardMission-
      * RunKartAi), que e o move_yaw aqui. */
@@ -1851,7 +2292,7 @@ void scene_award_kart_step(const SceneAwardPath *path,
         kart->speed += a;
         if (kart->speed > goal) kart->speed = goal;
     } else if (kart->speed > goal) {
-        kart->speed -= 26.0f / 4096.0f; /* 0x19a>>4 fx32 modelo */
+        kart->speed -= 26.0f / 4096.0f; /* 0x19a>>4 fx32 model */
         if (kart->speed < goal) kart->speed = goal;
     }
     kart->pos[0] += -sinf(kart->move_yaw) * kart->speed;
@@ -1886,7 +2327,7 @@ void scene_award_kart_step(const SceneAwardPath *path,
                 kart->turn_angle = target;
         }
     } else if (!kart->hopping && kart->turn_angle != 0.0f) {
-        float decay = 0.023f; /* mTurnAngleStep padrao */
+        float decay = 0.023f; /* mTurnAngleStep default */
         if (kart->turn_angle > 0.0f) {
             kart->turn_angle -= decay;
             if (kart->turn_angle < 0.0f) kart->turn_angle = 0.0f;
@@ -1958,7 +2399,7 @@ int scene_award_collide_walls(SceneAwardKart *kart,
                 float d2 = dx * dx + dz * dz;
                 if (d2 < best_d2) { best_d2 = d2; bx = cx; bz = cz; }
             }
-            /* dentro da projecao XZ do tri? */
+            /* inside of the projecao XZ do tri? */
             float d = (t[5] - t[8]) * (t[0] - t[6]) +
                       (t[6] - t[3]) * (t[2] - t[8]);
             int inside = 0;

@@ -9,12 +9,12 @@
 const char *mode_name(MkdsMode m)
 {
     switch (m) {
-    case MODE_GRAND_PRIX:    return "Grand Prix (50/100/150/Mirror, 8 copas)";
-    case MODE_TIME_TRIAL:    return "Time Trials (recordes + ghost no MC)";
-    case MODE_VS_OFFLINE:    return "VS offline (ate 7 bots)";
-    case MODE_BATTLE:        return "Battle (Balloon: Circulo/L2; Shine Runners)";
-    case MODE_MISSION:       return "Mission Mode (7 fases + chefes)";
-    case MODE_EMBLEM_EDITOR: return "Editor de emblema 32x32 (D-Pad/analogico)";
+    case MODE_GRAND_PRIX:    return "Grand Prix (50/100/150/Mirror, 8 cups)";
+    case MODE_TIME_TRIAL:    return "Time Trials (records + ghost on MC)";
+    case MODE_VS_OFFLINE:    return "VS offline (up to 7 bots)";
+    case MODE_BATTLE:        return "Battle (Balloon: L2; Shine Runners)";
+    case MODE_MISSION:       return "Mission Mode (7 levels + bosses)";
+    case MODE_EMBLEM_EDITOR: return "Emblem editor 32x32 (D-Pad/analog)";
     }
     return "?";
 }
@@ -26,7 +26,7 @@ int mode_is_implemented(MkdsMode m)
     return m >= MODE_GRAND_PRIX && m <= MODE_MISSION;
 }
 
-/* ---- classe ---- */
+/* ---- class ---- */
 int mode_class_valid(ModeCc cc)
 {
     return cc == MODE_CC_50 || cc == MODE_CC_100 ||
@@ -39,18 +39,68 @@ ModeClass mode_class_of(ModeCc cc)
     c.cc = c.mirror ? 150 : (int)cc;
     return c;
 }
-static int class_index(ModeClass c) /* 0..3 p/ progresso */
+static int class_index(ModeClass c) /* 0..3 p/ progress */
 {
     if (c.mirror) return 3;
     return c.cc == 50 ? 0 : c.cc == 100 ? 1 : 2;
 }
 
 /* ---- Grand Prix ---- */
+/* rankpoint.rpt (ROM europeia, MainRace.carc): a 1a linha do
+ * arquivo e o cabecalho NKPT; LookupRankPoints le rows+offset+1.
+ * Linhas abaixo = arquivo[1..19] na ordem: GP, VS 8..2 karts,
+ * equipes desequilibradas 8..2, equipes equilibradas 8..4. */
+static const u8 rankpoint_rows[19][MODE_KARTS] = {
+    {10, 8, 6, 4, 3, 2, 1, 0},   /* GP (e VS 8 karts: line equal) */
+    {10, 8, 6, 4, 3, 2, 1, 0},   /* VS 8 */
+    {10, 8, 6, 4, 2, 1, 0, 0},   /* VS 7 */
+    {10, 8, 6, 3, 1, 0, 0, 0},   /* VS 6 */
+    {10, 8, 5, 2, 0, 0, 0, 0},   /* VS 5 */
+    {10, 7, 4, 1, 0, 0, 0, 0},   /* VS 4 */
+    {10, 7, 4, 0, 0, 0, 0, 0},   /* VS 3 */
+    {10, 5, 0, 0, 0, 0, 0, 0},   /* VS 2 */
+    {15, 7, 2, 2, 1, 1, 0, 0},   /* teams deseq. 8 */
+    {15, 7, 3, 1, 1, 0, 0, 0},   /* teams deseq. 7 */
+    {15, 6, 2, 1, 1, 0, 0, 0},   /* teams deseq. 6 */
+    {15, 6, 2, 1, 0, 0, 0, 0},   /* teams deseq. 5 */
+    {15, 6, 2, 0, 0, 0, 0, 0},   /* teams deseq. 4 */
+    {15, 6, 1, 0, 0, 0, 0, 0},   /* teams deseq. 3 */
+    {15, 5, 0, 0, 0, 0, 0, 0},   /* teams deseq. 2 */
+    {15, 12, 9, 6, 4, 2, 1, 0},  /* teams equil. 8 (4x4) */
+    {15, 12, 9, 6, 3, 1, 0, 0},  /* teams equil. 7 */
+    {15, 11, 8, 5, 3, 1, 0, 0},  /* teams equil. 6 */
+    {15, 11, 8, 3, 1, 0, 0, 0}   /* teams equil. 5 */
+    /* equipes equil. 4 (2x2) = {15,10,6,1}: linha 19 do arquivo,
+     * fora da tabela p/ nao deslocar os indices acima; ver
+     * rank_points_teams. */
+};
+int rank_points(int kart_count, int position)
+{
+    if (kart_count < 1 || kart_count > MODE_KARTS) return 0;
+    if (position < 1 || position > kart_count) return 0;
+    if (kart_count == 1) return 10; /* without line own no file */
+    return rankpoint_rows[1 + (MODE_KARTS - kart_count)][position - 1];
+}
+int rank_points_teams(int kart_count, int position,
+                      int team0_count, int team1_count)
+{
+    static const u8 equil4[MODE_KARTS] = {15, 10, 6, 1, 0, 0, 0, 0};
+    int balanced;
+    if (kart_count < 2 || kart_count > MODE_KARTS) return 0;
+    if (position < 1 || position > kart_count) return 0;
+    /* LookupRankPoints: baseRow 0xf (equil.) so com >3 karts e
+     * os dois lados >1; senao baseRow 8 (deseq.). */
+    balanced = kart_count > 3 && team0_count > 1 && team1_count > 1;
+    if (balanced && kart_count == 4) return equil4[position - 1];
+    if (balanced)
+        return rankpoint_rows[15 + (MODE_KARTS - kart_count)]
+                             [position - 1];
+    return rankpoint_rows[8 + (MODE_KARTS - kart_count)][position - 1];
+}
 int gp_points_for_position(int position)
 {
-    static const int pts[MODE_KARTS] = {10, 8, 6, 4, 3, 2, 1, 0};
     if (position < 1 || position > MODE_KARTS) return 0;
-    return pts[position - 1];
+    return rankpoint_rows[0][position - 1];
 }
 const char *gp_cup_name(int cup)
 {
@@ -117,7 +167,9 @@ int gp_record_race(GpState *gp, const int finish_order[MODE_KARTS])
     if (!gp || gp->done || !valid_finish_order(finish_order)) return -1;
     for (pos = 1; pos <= MODE_KARTS; pos++) {
         int k = finish_order[pos - 1];
-        gp->points[k] += gp_points_for_position(pos);
+        gp->last_position[k] = pos;
+        gp->last_points[k] = gp_points_for_position(pos);
+        gp->points[k] += gp->last_points[k];
         gp->position_sum[k] += pos;
         if (pos == 1) gp->wins[k]++;
     }
@@ -125,27 +177,39 @@ int gp_record_race(GpState *gp, const int finish_order[MODE_KARTS])
     if (gp->race_index >= MODE_CUP_TRACKS) gp->done = 1;
     return 0;
 }
-void gp_standings(const GpState *gp, int order[MODE_KARTS])
+/* Chave de ordenacao original (race_end.c SetKartCupRanks):
+ * total*16 + humano*8 + (8 - posicao na ultima corrida).
+ * Sem corrida ainda (last_position 0) vale 9: jogador na frente
+ * pelo bit humano, CPUs em ordem de kart. */
+static int standings_key(int total, int kart, int last_position)
+{
+    int pos = last_position >= 1 && last_position <= MODE_KARTS
+                  ? last_position : MODE_KARTS + 1;
+    return total * 16 + (kart == MODE_PLAYER ? 8 : 0) +
+           (MODE_KARTS - pos);
+}
+static void sort_by_key(const int key[MODE_KARTS],
+                        int order[MODE_KARTS])
 {
     int i, j;
     for (i = 0; i < MODE_KARTS; i++) order[i] = i;
     for (i = 1; i < MODE_KARTS; i++) {           /* insertion sort */
         int k = order[i];
         for (j = i - 1; j >= 0; j--) {
-            int o = order[j], before;
-            if (gp->points[k] != gp->points[o])
-                before = gp->points[k] > gp->points[o];
-            else if (gp->wins[k] != gp->wins[o])
-                before = gp->wins[k] > gp->wins[o];
-            else if (gp->position_sum[k] != gp->position_sum[o])
-                before = gp->position_sum[k] < gp->position_sum[o];
-            else
-                before = k < o;
-            if (!before) break;
+            int o = order[j];
+            if (!(key[k] > key[o] || (key[k] == key[o] && k < o)))
+                break;
             order[j + 1] = o;
         }
         order[j + 1] = k;
     }
+}
+void gp_standings(const GpState *gp, int order[MODE_KARTS])
+{
+    int key[MODE_KARTS], i;
+    for (i = 0; i < MODE_KARTS; i++)
+        key[i] = standings_key(gp->points[i], i, gp->last_position[i]);
+    sort_by_key(key, order);
 }
 int gp_rank_of(const GpState *gp, int kart)
 {
@@ -168,7 +232,7 @@ GpTrophy gp_trophy(const GpState *gp, int kart)
 int gp_stars(const GpState *gp, int kart)
 {
     if (!gp || kart < 0 || kart >= MODE_KARTS || !gp->done) return 0;
-    if (kart != MODE_PLAYER) return 0; /* grade e do jogador (original) */
+    if (kart != MODE_PLAYER) return 0; /* grade e do player (original) */
     return f6_grade_stars(gp_grade(gp));
 }
 u32 gp_unlocked_mask_after(const GpState *gp, u32 mask)
@@ -177,7 +241,7 @@ u32 gp_unlocked_mask_after(const GpState *gp, u32 mask)
     return mask | (1u << 0) | (1u << 1) | (1u << 4) | (1u << 5);
 }
 
-/* ---- Progresso / serializacao ---- */
+/* ---- Progress / serializacao ---- */
 void modes_progress_init(ModesProgress *p)
 {
     int i;
@@ -238,7 +302,7 @@ int modes_progress_serialize(const ModesProgress *p, u8 *buf, u32 cap)
     if (!p || !buf || cap < MODES_PROGRESS_BLOB_SIZE) return -1;
     memset(buf, 0, MODES_PROGRESS_BLOB_SIZE);
     put32(buf, &o, 0x504D4B4Du); /* 'MKMP' LE */
-    put32(buf, &o, 1);           /* versao */
+    put32(buf, &o, 1);           /* version */
     for (i = 0; i < 4; i++) put32(buf, &o, p->cups_unlocked[i]);
     for (i = 0; i < 4; i++) for (j = 0; j < MODE_CUPS; j++) buf[o++] = p->trophy[i][j];
     for (i = 0; i < 4; i++) for (j = 0; j < MODE_CUPS; j++) buf[o++] = p->stars[i][j];
@@ -301,6 +365,15 @@ int tt_on_lap_crossed(TtState *tt, u32 frame)
 {
     u32 lap_time;
     if (!tt || tt->finished || frame < tt->lap_start_frame) return 0;
+    if (!tt->started) {
+        /* Cruzamento da largada (lap 0->1 do race.c): abre a
+         * volta 1. Antes fechava uma "lap" de ~30 frames,
+         * gravava isso como melhor volta e terminava o TT
+         * depois de 2 voltas de verdade. */
+        tt->started = 1;
+        tt->lap_start_frame = frame;
+        return 0;
+    }
     lap_time = frame - tt->lap_start_frame;
     tt->lap_frames[tt->lap - 1] = lap_time;
     if (!tt->best_lap_frames || lap_time < tt->best_lap_frames)
@@ -358,7 +431,7 @@ int ghost_writer_push(GhostWriter *w, u32 frame, const s32 pos[3], s32 yaw)
     int i, need_key;
     if (!w || w->overflowed) return -1;
     if (w->started && frame - w->last_frame < GHOST_SAMPLE_PERIOD)
-        return 1;                       /* fora do periodo */
+        return 1;                       /* outside do periodo */
     v[0] = pos[0]; v[1] = pos[1]; v[2] = pos[2]; v[3] = yaw;
     need_key = !w->started;
     if (!need_key)
@@ -389,7 +462,7 @@ u32 ghost_writer_finish(GhostWriter *w, u32 total_frames)
     u32 o = 0;
     if (!w) return 0;
     put32(w->buf, &o, 0x48474B4Du);     /* 'MKGH' LE */
-    put32(w->buf, &o, 1);               /* versao */
+    put32(w->buf, &o, 1);               /* version */
     put32(w->buf, &o, (u32)w->track_id);
     put32(w->buf, &o, GHOST_SAMPLE_PERIOD);
     put32(w->buf, &o, w->count);
@@ -418,7 +491,7 @@ int ghost_reader_init(GhostReader *r, const u8 *buf, u32 len)
         return -1;
     return 0;
 }
-/* Decodifica amostra idx (0-based) p/ v[4]; -1 se truncado. */
+/* Decodifica sample idx (0-based) p/ v[4]; -1 if truncado. */
 static int ghost_decode(const GhostReader *r, u32 idx, s32 v[4])
 {
     u32 o = GHOST_HEADER_SIZE, i;
@@ -457,7 +530,7 @@ int ghost_reader_at(const GhostReader *r, u32 frame, s32 pos[3], s32 *yaw)
     if (ghost_decode(r, idx, a) != 0 || ghost_decode(r, idx + 1, b) != 0)
         return -1;
     {
-        s32 frac = (s32)(frame % GHOST_SAMPLE_PERIOD); /* 0 ou 1 */
+        s32 frac = (s32)(frame % GHOST_SAMPLE_PERIOD); /* 0 or 1 */
         s32 out[4];
         for (i = 0; i < 4; i++)
             out[i] = a[i] + (b[i] - a[i]) * frac / GHOST_SAMPLE_PERIOD;
@@ -467,7 +540,7 @@ int ghost_reader_at(const GhostReader *r, u32 frame, s32 pos[3], s32 *yaw)
 }
 
 
-/* ---- Ghost no Memory Card (formato puro) ---- */
+/* ---- Ghost no Memory Card (format pure) ---- */
 int ghost_mc_filename(int track_id, char *buf, int cap)
 {
     if (!buf || cap < 20 || track_id < 0 || track_id >= MODE_TRACKS)
@@ -485,7 +558,7 @@ int ghost_mc_pack(u8 *out, u32 cap, const u8 *blob, u32 blob_len,
     if (ghost_reader_init(&r, blob, blob_len) != 0) return -1;
     memset(out, 0, GHOST_MC_HEADER_SIZE);
     put32(out, &o, 0x4D474B4Du);        /* 'MKGM' LE */
-    put32(out, &o, 1);                  /* versao */
+    put32(out, &o, 1);                  /* version */
     put32(out, &o, (u32)r.track_id);
     put32(out, &o, r.total_frames);
     put32(out, &o, best_lap_frames);
@@ -576,13 +649,17 @@ int vs_record_race(VsState *vs, const int finish_order[MODE_KARTS])
 {
     int pos, active = vs ? vs->rules.bot_count + 1 : 0;
     if (!vs || vs->done || !valid_finish_order(finish_order)) return -1;
-    if (vs->rules.points_enabled)
-        for (pos = 1; pos <= MODE_KARTS; pos++) {
-            int k = finish_order[pos - 1];
-            if (k >= active) continue;   /* slot sem kart */
-            vs->points[k] += gp_points_for_position(pos);
-            if (pos == 1) vs->wins[k]++;
-        }
+    for (pos = 1; pos <= MODE_KARTS; pos++) {
+        int k = finish_order[pos - 1];
+        if (k >= active) continue;       /* slot without kart */
+        vs->last_position[k] = pos;
+        /* Tabela pelo numero de karts ativos (rankpoint.rpt),
+         * nao a do GP: 4 karts = 10/7/4/1, 2 = 10/5 etc. */
+        vs->last_points[k] = vs->rules.points_enabled
+                                 ? rank_points(active, pos) : 0;
+        vs->points[k] += vs->last_points[k];
+        if (pos == 1) vs->wins[k]++;
+    }
     vs->race_index++;
     if (vs->rules.race_count > 0 && vs->race_index >= vs->rules.race_count) {
         vs->done = 1;
@@ -600,11 +677,12 @@ int vs_record_race(VsState *vs, const int finish_order[MODE_KARTS])
 }
 void vs_standings(const VsState *vs, int order[MODE_KARTS])
 {
-    GpState tmp;   /* reusa o desempate do GP */
-    memset(&tmp, 0, sizeof(tmp));
-    memcpy(tmp.points, vs->points, sizeof(tmp.points));
-    memcpy(tmp.wins, vs->wins, sizeof(tmp.wins));
-    gp_standings(&tmp, order);
+    int key[MODE_KARTS], i;
+    for (i = 0; i < MODE_KARTS; i++)
+        key[i] = standings_key(vs->rules.points_enabled
+                                   ? vs->points[i] : vs->wins[i],
+                               i, vs->last_position[i]);
+    sort_by_key(key, order);
 }
 
 /* ---- Battle ---- */
@@ -619,8 +697,9 @@ int battle_init(BattleState *b, BattleKind kind, int kart_count,
     b->kart_count = kart_count;
     b->time_left_frames = time_limit_frames;
     b->winner = -1;
-    b->shine_holder = -1;
-    b->shine_period_left = BATTLE_SHINE_PERIOD_FRAMES;
+    b->shines_ground = BATTLE_SHINE_TOTAL;
+    b->shine_period_left = BATTLE_SHINE_FIRST_PERIOD_FRAMES;
+    b->shine_periods_done = 0;
     for (i = 0; i < kart_count; i++) {
         b->alive[i] = 1;
         b->balloons[i] = BATTLE_BALLOONS_START;
@@ -636,7 +715,7 @@ ModeRaceConfig battle_race_config(const BattleState *b, int arena_track_id)
     c.cc = 100; c.mirror = 0;
     c.bot_count = b->kart_count - 1;
     c.items_enabled = 1;
-    c.laps = 0;                  /* sem voltas: tempo/eliminacao */
+    c.laps = 0;                  /* without laps: tempo/eliminacao */
     return c;
 }
 static int battle_alive_count(const BattleState *b)
@@ -665,7 +744,7 @@ int battle_hit(BattleState *b, int victim, int attacker)
         !b->alive[victim]) return 0;
     ev |= BATTLE_EV_HIT;
     if (attacker >= 0 && attacker < b->kart_count && attacker != victim &&
-        b->kind == BATTLE_BALLOON)
+        b->alive[attacker] && b->kind == BATTLE_BALLOON)
         b->score[attacker]++;
     if (b->kind == BATTLE_BALLOON) {
         if (b->balloons[victim] > 0) b->balloons[victim]--;
@@ -676,8 +755,11 @@ int battle_hit(BattleState *b, int victim, int attacker)
             b->alive[victim] = 0;
             ev |= BATTLE_EV_ELIMINATED;
         }
-    } else if (b->shine_holder == victim) {
-        b->shine_holder = -1;
+    } else if (b->score[victim] > 0) {
+        /* Shine: derruba 1 p/ o chao (o main reativa um ponto
+         * OBJI 107 da arena p/ ele ser pego de novo). */
+        b->score[victim]--;
+        b->shines_ground++;
         ev |= BATTLE_EV_SHINE_DROP;
     }
     ev |= battle_check_over(b);
@@ -700,37 +782,41 @@ int battle_inflate_hold(BattleState *b, int kart, int holding)
 }
 int battle_shine_pickup(BattleState *b, int kart)
 {
-    if (!b || b->over || b->kind != BATTLE_SHINE || b->shine_holder != -1 ||
+    if (!b || b->over || b->kind != BATTLE_SHINE ||
+        b->shines_ground <= 0 ||
         kart < 0 || kart >= b->kart_count || !b->alive[kart]) return 0;
-    b->shine_holder = kart;
+    b->shines_ground--;
+    b->score[kart]++;
     return BATTLE_EV_SHINE_PICK;
 }
 int battle_tick(BattleState *b)
 {
     int ev = 0, i;
     if (!b || b->over) return 0;
-    if (b->kind == BATTLE_SHINE) {
-        if (b->shine_holder >= 0) {
-            b->score[b->shine_holder]++;
-            b->shine_period_frames[b->shine_holder]++;
+    if (b->kind == BATTLE_SHINE && battle_alive_count(b) > 1 &&
+        --b->shine_period_left <= 0) {
+        /* Fim do periodo: quem tem menos Shines sai (todos os
+         * empatados no minimo); se todos tem o mesmo tanto,
+         * ninguem sai. Shines do eliminado voltam p/ o chao. */
+        int mn = -1, mx = -1;
+        for (i = 0; i < b->kart_count; i++) {
+            if (!b->alive[i]) continue;
+            if (mn < 0 || b->score[i] < mn) mn = b->score[i];
+            if (mx < 0 || b->score[i] > mx) mx = b->score[i];
         }
-        if (--b->shine_period_left <= 0 && battle_alive_count(b) > 1) {
-            int worst = -1;
+        if (mn >= 0 && mn < mx) {
             for (i = 0; i < b->kart_count; i++) {
-                if (!b->alive[i] || i == b->shine_holder) continue;
-                if (worst < 0 ||
-                    b->shine_period_frames[i] < b->shine_period_frames[worst])
-                    worst = i;
-            }
-            if (worst >= 0) {
-                b->alive[worst] = 0;
+                if (!b->alive[i] || b->score[i] != mn) continue;
+                b->alive[i] = 0;
+                b->shines_ground += b->score[i];
+                b->score[i] = 0;
                 ev |= BATTLE_EV_ELIMINATED;
             }
-            for (i = 0; i < MODE_KARTS; i++) b->shine_period_frames[i] = 0;
-            b->shine_period_left = BATTLE_SHINE_PERIOD_FRAMES;
-            ev |= battle_check_over(b);
-            if (b->over) return ev;
         }
+        b->shine_periods_done++;
+        b->shine_period_left = BATTLE_SHINE_PERIOD_FRAMES;
+        ev |= battle_check_over(b);
+        if (b->over) return ev;
     }
     if (b->time_left_frames > 0 && --b->time_left_frames == 0) {
         int best = -1;
@@ -762,8 +848,8 @@ const char *battle_kind_name(BattleKind kind)
 const char *battle_kind_desc(BattleKind kind)
 {
     return kind == BATTLE_SHINE
-        ? "Segure o Shine; o pior sai a cada 30 s"
-        : "Estoure os baloes dos rivais (Circulo/L2 enche)";
+        ? "Collect Shines; lowest is out on the clock"
+        : "Pop rivals' balloons (L2 inflates)";
 }
 void battle_standings(const BattleState *b, int order[MODE_KARTS])
 {
@@ -795,20 +881,23 @@ int battle_hud_text(const BattleState *b, int kart, char *buf, int cap)
         return -1;
     battle_standings(b, order);
     if (b->kind == BATTLE_SHINE) {
-        int sec = b->score[kart] / 60;
         return snprintf(buf, (size_t)cap,
-                        "SHINE %d:%02d%s lider kart%d elim %d:%02d",
-                        sec / 60, sec % 60,
-                        b->shine_holder == kart ? " (com voce!)" : "",
-                        order[0] + 1,
+                        "SHINES %d  leader kart%d (%d)  elim %d:%02d%s",
+                        b->score[kart], order[0] + 1,
+                        b->score[order[0]],
                         b->shine_period_left / 3600,
-                        (b->shine_period_left / 60) % 60);
+                        (b->shine_period_left / 60) % 60,
+                        b->alive[kart] ? "" : "  eliminated");
     }
-    return snprintf(buf, (size_t)cap, "BALOES %d+%d  tempo %d:%02d",
+    if (b->time_left_frames > 0)
+        return snprintf(buf, (size_t)cap, "BALLOONS %d+%d  time %d:%02d%s",
+                        b->balloons[kart], b->reserve[kart],
+                        b->time_left_frames / 3600,
+                        (b->time_left_frames / 60) % 60,
+                        b->alive[kart] ? "" : "  eliminated");
+    return snprintf(buf, (size_t)cap, "BALLOONS %d+%d%s",
                     b->balloons[kart], b->reserve[kart],
-                    b->time_left_frames > 0 ? b->time_left_frames / 3600 : 0,
-                    b->time_left_frames > 0
-                        ? (b->time_left_frames / 60) % 60 : 0);
+                    b->alive[kart] ? "" : "  eliminated");
 }
 
 /* ---- Mission ---- */
@@ -925,7 +1014,7 @@ int mission_def(int level, int index, MissionDef *out)
      * count_limit 0 vira 1 (GetMissionRunCountLimit). */
     out->count_limit_raw = r->count_limit;
     out->target = r->count_limit;
-    if (r->kind == 6) out->target = 1;  /* chegar em 1o */
+    if (r->kind == 6) out->target = 1;  /* chegar in 1o */
     if (out->target <= 0) out->target = 1;
     out->is_boss = index == MODES_MISSIONS_PER_LEVEL - 1;
     {
@@ -953,14 +1042,14 @@ int mission_def(int level, int index, MissionDef *out)
 const char *mission_objective_name(MissionObjective o)
 {
     switch (o) {
-    case MISSION_COLLECT_COINS:   return "Coletar moedas";
-    case MISSION_PASS_GATES:      return "Passar pelos portoes";
-    case MISSION_FINISH_POSITION: return "Terminar na posicao alvo";
-    case MISSION_HIT_ENEMIES:     return "Acertar inimigos";
+    case MISSION_COLLECT_COINS:   return "Collect coins";
+    case MISSION_PASS_GATES:      return "Pass through gates";
+    case MISSION_FINISH_POSITION: return "Finish in target position";
+    case MISSION_HIT_ENEMIES:     return "Hit enemies";
     case MISSION_DRIFT_COUNT:     return "Drifts/mini-turbos";
-    case MISSION_COLLECT_ITEMS:   return "Pegar caixas de item";
-    case MISSION_BOSS_RACE:       return "Chefe: vencer a corrida";
-    case MISSION_LAP_RACE:        return "Completar as voltas no tempo";
+    case MISSION_COLLECT_ITEMS:   return "Get item boxes";
+    case MISSION_BOSS_RACE:       return "Boss: win the race";
+    case MISSION_LAP_RACE:        return "Complete laps in time";
     default:                      return "?";
     }
 }
@@ -1009,19 +1098,22 @@ MissionStatus mission_event(MissionState *m, int amount)
     if (m->def.objective == MISSION_FINISH_POSITION ||
         m->def.objective == MISSION_LAP_RACE ||
         (m->def.objective == MISSION_BOSS_RACE && m->def.kind_orig == 6))
-        return m->status;               /* so fecha no fim da corrida */
+        return m->status;               /* only closes no end of the race */
     if (amount < 0) amount = 0;
     m->count += amount;
     if (m->count > m->def.target) m->count = m->def.target;
-    if (m->count >= m->def.target) mission_succeed(m);
+    /* Kind 4 conta mas nao fecha: mini-turbos so valem se as
+     * voltas tambem terminarem (mission_finish_race). */
+    if (m->def.kind_orig != 4 && m->count >= m->def.target)
+        mission_succeed(m);
     return m->status;
 }
 
-/* ---- contagem pendente (mission_run_state.c, kinds 1/5) ---- */
+/* ---- countdown pending (mission_run_state.c, kinds 1/5) ---- */
 static void mission_count_up_one(MissionState *m)
 {
-    /* AddMissionRunCount: teto = count limit; fecha nos kinds
-     * 0/1/3/5/7 ao atingir. */
+    /* AddMissionRunCount: cap = count limit; closes in the kinds
+     * 0/1/3/5/7 to the atingir. */
     if (m->count >= m->def.target) return;
     m->count++;
     if (m->count >= m->def.target) mission_succeed(m);
@@ -1102,7 +1194,23 @@ MissionStatus mission_tick(MissionState *m)
     if ((m->def.kind_orig == 1 || m->def.kind_orig == 5) &&
         m->timer != 0 && m->status == MISSION_RUNNING)
         m->timer--;
+    /* Kinds de contagem que fecham ao atingir o alvo
+     * (AddMissionRunCount: 0/1/3/5/7). O main atribui count
+     * direto (portoes/caixas do mundo), sem mission_event:
+     * sem esta checagem a missao so terminava no timeout como
+     * FAILED mesmo com o objetivo cumprido. Kind 4 fica de
+     * fora de proposito: mini-turbos so contam no fim das
+     * voltas (mission_finish_race). */
     if (m->status == MISSION_RUNNING &&
+        (m->def.kind_orig == 0 || m->def.kind_orig == 3 ||
+         m->def.kind_orig == 7) &&
+        m->count >= m->def.target)
+        mission_succeed(m);
+    /* Kind 6 (chegar em 1o) nao tem countdown no original
+     * (race_score.c: mTimeCountsDown=FALSE): o limite da tabela
+     * e referencia de score, nao falha por tempo. */
+    if (m->status == MISSION_RUNNING &&
+        m->def.kind_orig != 6 &&
         m->def.time_limit_frames > 0 &&
         m->elapsed_frames > (u32)m->def.time_limit_frames)
         m->status = MISSION_FAILED;
@@ -1120,21 +1228,49 @@ MissionStatus mission_finish_race(MissionState *m, int position)
             m->status = MISSION_FAILED;
         }
     } else if (m->def.objective == MISSION_LAP_RACE) {
-        m->count = m->def.target;       /* completou as voltas no tempo */
+        m->count = m->def.target;       /* completou as laps no time */
         mission_succeed(m);
-    } else if (m->count < m->def.target) {
-        m->status = MISSION_FAILED;     /* corrida acabou sem o alvo */
+    } else if (m->count >= m->def.target) {
+        /* Kind 4 (mini-turbos nas voltas) e contagem ja cumprida
+         * quando a corrida acaba: antes ficava RUNNING p/ sempre
+         * e o resultado saia com grade 0. */
+        mission_succeed(m);
+    } else {
+        m->status = MISSION_FAILED;     /* race acabou without o target */
     }
     return m->status;
 }
 int mission_unlocked(const ModesProgress *p, int level, int index)
 {
+    /* Frente 25 (original): dentro da fase aberta as 8 missoes
+     * sao livres em qualquer ordem; chefe apos as 8; fase
+     * seguinte apos as 9; fase 7 so com >=1 estrela (slot>=4)
+     * nas 54 missoes das fases 1-6. Antes era sequencial
+     * missao-a-missao, que nao e' o original. Mesma regra em
+     * menu_mission_unlocked (menu.c, sobre o MkdsSave). */
+    int reached = 0;
     if (!p || level < 1 || level > MODES_MISSION_LEVELS ||
         index < 0 || index >= MODES_MISSIONS_PER_LEVEL) return 0;
-    if (level == 1 && index == 0) return 1;
-    if (index > 0)
-        return p->mission_stars[level-1][index-1] > 0;
-    return p->mission_stars[level-2][MODES_MISSIONS_PER_LEVEL-1] > 0;
+    for (int lvl = 0; lvl < MODES_MISSION_LEVELS; lvl++) {
+        int filled = 1, all_star = 1;
+        for (int l = 0; l <= lvl && l < 6; l++)
+            for (int m = 0; m < MODES_MISSIONS_PER_LEVEL; m++)
+                if (p->mission_stars[l][m] < 4) all_star = 0;
+        for (int m = 0; m < MODES_MISSIONS_PER_LEVEL; m++)
+            if (!p->mission_stars[lvl][m]) filled = 0;
+        if (!filled) continue;
+        if (lvl == 5) {
+            if (all_star) reached = 6;
+        } else if (lvl < 6) {
+            reached = lvl + 1;
+        }
+    }
+    if (level - 1 > reached) return 0;
+    if (index < 8) return 1;
+    if (p->mission_stars[level-1][8]) return 1;
+    for (int m = 0; m < 8; m++)
+        if (!p->mission_stars[level-1][m]) return 0;
+    return 1;
 }
 int modes_progress_apply_mission(ModesProgress *p, const MissionState *m)
 {

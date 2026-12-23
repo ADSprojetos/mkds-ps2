@@ -38,6 +38,15 @@ int main(void)
           font_clut_alpha(10) == 85 && font_clut_alpha(5) == 42 &&
           font_clut_alpha(255) == 128,
           "font_clut_alpha 0/5/10/15 = 0/42/85/128 (nao 0/2/5/7)");
+    /* frente 20: CLUT por fonte (nivel NFTR = cor de paleta opaca) */
+    CHECK(font_clut_entry(FONT_MARIO, 0) == 0 &&
+          font_clut_entry(FONT_MARIO, 5) == 0x80FFFFFFu &&
+          font_clut_entry(FONT_MARIO, 10) == 0x80000000u,
+          "marioFont: preenchimento branco opaco, contorno preto opaco");
+    CHECK(font_clut_entry(FONT_LC_M, 15) == 0x80FFFFFFu &&
+          font_clut_entry(FONT_LC_S, 15) == 0x80FFFFFFu &&
+          font_clut_entry(FONT_LC_M, 0) == 0,
+          "LC: nivel 1 branco opaco (igual a antes)");
     CHECK(1, "18 itens com nome SFX MK2A valido (<=15 chars)");
     CHECK(strcmp(item_sfx_name(ITEM_SPINY_SHELL), "sfx_spiny") == 0,
           "espinhoso = sfx_spiny (SSAR 0xdc)");

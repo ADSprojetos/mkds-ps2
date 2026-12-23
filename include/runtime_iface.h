@@ -25,40 +25,43 @@
 #include <tamtypes.h>
 #include "mesh.h"
 
-/* ================= tipos base ======================================== */
-typedef s32 fx32;                 /* 20.12, igual ao DS              */
+/* ================= types base ======================================== */
+typedef s32 fx32;                 /* 20.12, equal to the DS              */
 #define FX_ONE   4096
 #define FX_FROM_FLOAT(f) ((fx32)((f) * 4096.0f))
 #define FX_TO_FLOAT(x)   ((float)(x) * (1.0f / 4096.0f))
 
 typedef struct { fx32 x, y, z; } FxVec3;
 
-/* ================= entrada (runtime -> jogo) ========================= */
+/* ================= entry (runtime -> game) ========================= */
 /* Preenchido pelo runtime a partir do DualShock 2 (libpad) 1x/frame.
- * Mapeamento decidido: X = acelerar, Quadrado = frear/re, R1 = drift,
- * L1 = item, D-Pad/analogico esq. = direcao, Circulo/L2 = encher
- * balao (substitui microfone), SELECT = minimapa, START = pausa. */
+ * Mapeamento decidido (atualizado frente 26, ver pad_map.h):
+ * X = acelerar, Quadrado = frear/re, R1/R2 = drift/hop,
+ * L1/Circulo = item, D-Pad/analogico esq. = direcao,
+ * L2 = encher balao (substitui SELECT/microfone do DS),
+ * SELECT = minimapa, START = pausa, Triangulo/R3 = olhar
+ * p/ tras (extra), L3+R3 = diagnostico. */
 typedef struct {
-    s16 steer;        /* -4096..4096 (fx12); D-Pad gera -4096/0/4096  */
-    u8 accel, brake;  /* 0/1 (sem analogico de gatilho no DS2 util)   */
-    u8 drift, item;   /* 0/1, nivel (jogo detecta borda)              */
-    u8 balloon;       /* Circulo/L2, substitui sopro no microfone     */
-    u8 pause_pressed; /* borda de START neste frame                   */
-    u8 map_pressed;   /* borda de SELECT neste frame                  */
+    s16 steer;        /* -4096..4096 (fx12); D-Pad generates -4096/0/4096  */
+    u8 accel, brake;  /* 0/1 (without analog of gatilho no DS2 util)   */
+    u8 drift, item;   /* 0/1, level (game detecta edge)              */
+    u8 balloon;       /* L2 segurado, substitui SELECT/mic DS   */
+    u8 pause_pressed; /* edge of START in this frame                   */
+    u8 map_pressed;   /* edge of SELECT in this frame                  */
 } RaceInput;
 
-/* ================= estado exposto p/ render/HUD ===================== */
-/* O jogo escreve; o runtime le. Nada aqui e' calculado pelo runtime. */
+/* ================= state exposed p/ render/HUD ===================== */
+/* O game escreve; o runtime le. Nothing here e' calculado by the runtime. */
 #define RACE_MAX_KARTS 8
 typedef struct {
-    FxVec3 pos;          /* posicao no mundo (unidades do jogo)      */
+    FxVec3 pos;          /* position no world (units do game)      */
     fx32 yaw;            /* angulo fx32: 4096 = volta completa? NAO:
                             convencao a fixar na fase 2 com a fisica;
                             aqui: radianos * 4096 p/ nao perder precisao */
-    fx32 speed;          /* unidades/frame em fx32                   */
+    fx32 speed;          /* unidades/frame in fx32                   */
     u8 lap, position;    /* 1..3, 1..8                               */
-    u8 item;             /* enum de item do jogo, 0 = nenhum         */
-    u8 flags;            /* RACE_KART_* abaixo                       */
+    u8 item;             /* enum of item do game, 0 = none         */
+    u8 flags;            /* RACE_KART_* below                       */
 } KartView;
 #define RACE_KART_DRIFTING  0x01
 #define RACE_KART_BOOST     0x02
@@ -66,7 +69,7 @@ typedef struct {
 #define RACE_KART_FINISHED  0x08
 
 typedef struct {
-    u32 frame;                    /* frames de corrida (60 Hz)       */
+    u32 frame;                    /* frames of race (60 Hz)       */
     KartView karts[RACE_MAX_KARTS];
     u8 player_index;
     u8 state;                     /* RACE_STATE_*                    */
@@ -75,7 +78,7 @@ typedef struct {
 #define RACE_STATE_RACING    1
 #define RACE_STATE_FINISHED  2
 
-/* ================= lado jogo (fase 2: NAO implementado) ============= */
+/* ================= side game (phase 2: NOT implementado) ============= */
 /* Carrega pista (KCL/NKM convertidos) + karts e zera o estado.
  * Retorna 0 ok. track_id 0..31. Os arquivos vem do runtime via
  * asset_open (abaixo); o jogo nao abre caminho direto. */
@@ -88,10 +91,10 @@ void race_shutdown(void);
  * prototipo da fase 1 nao tem substituto honesto p/ isto. */
 void physics_step(const RaceInput *in);
 
-/* Snapshot p/ render/HUD (sem efeito colateral). */
+/* Snapshot p/ render/HUD (without effect colateral). */
 const RaceView *race_view(void);
 
-/* ================= lado runtime (existe / prototipo) ================ */
+/* ================= side runtime (exists / prototipo) ================ */
 /* Assets: procura em mass:/MKDSPS2/, host:, mc0: (nesta ordem).
  * Retorna tamanho ou <0; buf do chamador (alinhado a 64 p/ DMA). */
 int asset_load(const char *name, void *buf, u32 buf_size);
@@ -108,11 +111,11 @@ void render_race_frame(GSGLOBAL *gs, const RaceView *view);
 typedef struct {
     u16 sfx_id;       /* id no banco convertido (motor/drift/item/voz) */
     u8 volume;        /* 0..127                                        */
-    s8 pan;           /* -64..63, calculado pelo jogo (distancia)      */
+    s8 pan;           /* -64..63, calculado by the game (distance)      */
     u16 pitch;        /* 4096 = normal                                 */
 } AudioEvent;
 void audio_push(const AudioEvent *ev);
-void audio_music_start(int track_id);   /* fase 3 */
+void audio_music_start(int track_id);   /* phase 3 */
 void audio_music_stop(void);
 
 /* Save: runtime grava/le o bloco opaco do jogo no Memory Card

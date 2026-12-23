@@ -3,7 +3,7 @@
  * sobem p/ o SPU2 a partir de 0x5010 (audsrv); o conversor garante
  * o teto de 2 MB e imprime os numeros.
  *
- * FASE 3.2 - CAUSA RAIZ do "nada som nenhum" (teste do Rhuan na 3.1)
+ * FASE 3.2 - CAUSA RAIZ do "no sound at all" (teste do Rhuan na 3.1)
  * e da tela preta da fase 3: o IRX embutido era carregado com
  * SifLoadModuleBuffer(), que espera um buffer na RAM DO IOP. O
  * ponteiro passado era da RAM da EE, entao o IOP tentava carregar
@@ -18,7 +18,7 @@
  * comeca na voz 1).
  *
  * FASE 3.3 - video do Rhuan na 3.2: diag preso a corrida inteira
- * em "audio: carregando CDVDMAN/LIBSD...", sem som. Ou seja, o
+ * em "audio: loading CDVDMAN/LIBSD...", sem som. Ou seja, o
  * SifLoadModule("rom0:CDVDMAN") (tentado antes do LIBSD) nunca
  * retornou no PCSX2 dele bootando ELF via host. Os samples do
  * ps2sdk NUNCA carregam CDVDMAN (ele ja e' residente do boot do
@@ -85,7 +85,7 @@
  *  2) watchdog por etapa: carregar modulo = 3 s (se nao voltou,
  *     nao volta), init/upload = 6 s;
  *  3) audio_diag_for_race(): na corrida so mostra erro final,
- *     nunca "carregando..." (o menu continua mostrando tudo);
+ *     nunca "loading..." (o menu continua mostrando tudo);
  *  4) MAX_SAMPLES 16 -> 24 p/ caber os SFX de itens/roleta quando
  *     o conversor emitir (ver audio.h).
  * Integracao pendente no main.c (outra frente): chamar
@@ -93,20 +93,20 @@
  * rotas resolverem fora da corrida, e usar audio_diag_for_race()
  * no HUD da corrida.
  *
- * FASE 14 frente D - feedback fase 13: "nao saiu mais" som.
+ * FASE 14 frente D - feedback fase 13: "no sound came out anymore" som.
  * audio.c/audsrv.irx identicos fase 12->13; a novidade da 13 foi
  * a ISO, que NAO levava audsrv.irx e a rota 1 nem tentava
- * cdrom0: (corrigido em tools/empacotar_iso.py + caminhos abaixo).
+ * cdrom0: (corrigido em tools/package_iso.py + caminhos abaixo).
  * Alem disso, buracos que escondiam o motivo numa foto:
  *  1) rota 1 tentava 7 caminhos x watchdog 3 s = ate 21 s muda
  *     antes da rota 2 (diag mudava e zerava o watchdog): agora
  *     teto TOTAL por rota (10 s rota 1, 7 s rotas 2/3);
- *  2) "pronto mas mudo" era invisivel: menu esconde diag se
+ *  2) "ready but silent" era invisivel: menu esconde diag se
  *     ready e a corrida so mostrava AUDIO_FALHOU -- musica
  *     ausente/play falho/falhas de upload (SPU2 cheio com vozes)
  *     nao apareciam. Agora diag final traz rota/amostras/falhas/
  *     sbv, musica ausente ou play falho fica visivel na corrida,
- *     e o "ok tocando" aparece ~8 s na 1a largada p/ foto;
+ *     e o "ok playing" aparece ~8 s na 1a largada p/ foto;
  *  3) token de geracao: thread abandonada de um init antigo nao
  *     confunde attempt==1 de um init novo; mutex de upload p/
  *     vozes (extra) e troca de pista nao disputarem up_buf/
@@ -123,7 +123,7 @@
 #include "audsrv_irx.h"
 #include "libsd_irx.h"
 
-#define MAX_SAMPLES 320 /* pista ~45 + vozes 8 sets x(14 A + ate 14 B) */
+#define MAX_SAMPLES 320 /* track ~45 + voices 8 sets x(14 A + until 14 B) */
 /* Vozes SPU2: 0 e' do stream PCM do audsrv; musica 1/2, motor 3,
  * SFX no alocador automatico (que comeca na voz 1 e pula as
  * ocupadas). */
@@ -138,27 +138,39 @@ typedef struct {
 
 static Sample samples[MAX_SAMPLES];
 static int sample_count = 0;
-/* Escritos pela thread de audio, lidos pelo loop principal. */
+/* Escritos by the thread of audio, lidos by the loop principal. */
 static volatile int ready = 0;
 static volatile int audio_state = AUDIO_SEM_ARQUIVO;
-static char diag[128] = "audio: sem audio.mk2a (gere os assets)";
-static volatile int diag_seq = 0; /* muda a cada etapa (timeout) */
-static int load_frames = 0; /* frames na mesma etapa (timeout) */
+static char diag[128] = "audio: no audio.mk2a (generate the assets)";
+static volatile int diag_seq = 0; /* changes a each stage (timeout) */
+static int load_ms = 0; /* ms in the same stage (timeout, time real) */
 static int seen_seq = 0;
-static int attempt_frames = 0; /* frames na rota atual (teto total) */
-static int music_playing = 0;
-static int music_volume_pct = 85; /* fase 15E: opcao do menu */
-static int engine_playing = 0;
+static int attempt_ms = 0; /* ms in the route current (time real) */
+static int total_ms = 0;   /* ms somados of the routes (cap global) */
+static volatile int wd_started = 0, wd_hold = 0;
+static void audio_wd_start(void); /* phase 20: watchdog time real */
+/* Phase 21: queue of commands (definida below) + watchdog dela. */
+static int audio_cmd_worker_start(void);
+static const char *cmd_name(int type);
+static volatile int cmd_active = 0, cmd_age_ms = 0;
+static volatile int music_starting = 0;
+static volatile int audio_dead = 0; /* command RPC travou: mudo in the session */
+static volatile int music_playing = 0;
+static int music_volume_pct = 85; /* phase 15E: option do menu */
+static int sfx_volume_pct = 80;   /* options[1] efeitos (2026-12-22:
+                                   * antes a opcao nao era aplicada) */
+static volatile int engine_playing = 0;
 static int engine_last_vol = -1;
-static int loop_channel_playing[8]; /* fase 6B: canais 4..7 */
-static char loop_channel_name[8][17];
-static int loop_last_vol[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
-static int loop_last_pan[8];
-/* Fase 14: diagnostico foto-avel do "pronto mas mudo". */
-static volatile int music_bad = 0;    /* sem musica/play falhou */
+static int engine_last_pitch = -1; /* front 22: bucket aplicado */
+static volatile int loop_channel_playing[9]; /* channels 4..8 */
+static char loop_channel_name[9][17];
+static int loop_last_vol[9] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};
+static int loop_last_pan[9];
+/* Phase 14: diagnostic foto-avel do "ready but silent". */
+static volatile int music_bad = 0;    /* without musica/play failed */
 static volatile int diag_show = 0;    /* frames exibindo diag ok */
-static volatile int diag_shown = 0;   /* ja exibiu nesta residencia */
-static volatile int last_falhas = 0;  /* falhas do upload da pista */
+static volatile int diag_shown = 0;   /* already exibiu in this residencia */
+static volatile int last_falhas = 0;  /* failures do upload of the track */
 static volatile int upload_busy = 0;  /* mutex up_buf/samples */
 static volatile int generation = 0;   /* token anti-thread velha */
 /* Buffer de upload alinhado p/ o audsrv copiar p/ o SPU2. Fica em
@@ -176,7 +188,8 @@ static const u8 *g_mk2a = NULL;
 static unsigned int g_mk2a_size = 0;
 /* 3 stacks das rotas de init + reload + extra: nenhuma thread
  * divide stack com outra (extra+reload simultaneos = crash). */
-static u8 audio_thread_stack[5][64 * 1024] __attribute__((aligned(16)));
+static u8 audio_thread_stack[8][64 * 1024] __attribute__((aligned(16)));
+static volatile int spawn_counter = 0; /* phase 19: stack rotativa */
 /* FASE 5: rotas limitadas (watchdog no audio_poll_frame):
  * 1 = rom0:LIBSD + audsrv.irx de ARQUIVO (provada no video);
  * 2 = rom0:LIBSD + audsrv embutido;
@@ -191,16 +204,42 @@ static volatile int claimed_init = 0;
 static volatile int libsd_done = 0;
 static char attempt_log[160] = "";
 static volatile int force_next = 0;
-static volatile int route_used = 0; /* rota que subiu (0 = nenhuma) */
-/* Fase 6B: fila de MK2A extras (vozes), upload append apos a pista. */
+static volatile int route_used = 0; /* route that uploaded (0 = none) */
+/* Phase 6B: queue of MK2A extras (voices), upload append after a pista. */
 #define MAX_EXTRA 8
 static const u8 *extra_buf[MAX_EXTRA];
 static unsigned int extra_size[MAX_EXTRA];
 static volatile int extra_count = 0;   /* enfileirados */
-static volatile int extra_done = 0;    /* ja subidos nesta residencia */
+static volatile int extra_done = 0;    /* already subidos in this residencia */
 static volatile int extra_thread_running = 0;
 static void drain_extra_queue(int gen);
 static int sbv_lmb = -999, sbv_prefix = -999;
+/* Correcao2: resumo acumulado do init p/ foto do titulo. Cada
+ * etapa grava seu retorno aqui e NADA apaga a anterior (o diag
+ * de etapa continua sobrescrevendo, como antes). -999 = etapa
+ * ainda nao rodou. */
+static char diag_summary[256] = "";
+static int sum_rota, sum_libsd_ret, sum_audsrv_ret;
+static int sum_init_ret, sum_adpcm_ret;
+static char sum_audsrv_path[96] = "-";
+static void summary_update(void)
+{
+    snprintf(diag_summary, sizeof(diag_summary),
+             "route%d libsd=%d audsrv=%s ret=%d init=%d adpcm=%d "
+             "sbv=%d/%d",
+             sum_rota, sum_libsd_ret, sum_audsrv_path,
+             sum_audsrv_ret, sum_init_ret, sum_adpcm_ret,
+             sbv_lmb, sbv_prefix);
+}
+static void summary_reset(void)
+{
+    sum_rota = 0;
+    sum_libsd_ret = sum_audsrv_ret = -999;
+    sum_init_ret = sum_adpcm_ret = -999;
+    snprintf(sum_audsrv_path, sizeof(sum_audsrv_path), "-");
+    summary_update();
+}
+const char *audio_diag_summary(void) { return diag_summary; }
 
 void audio_note_sbv(int lmb, int prefix)
 {
@@ -220,7 +259,22 @@ static void set_diag(const char *fmt, ...)
     vsnprintf(diag, sizeof(diag), fmt, ap);
     va_end(ap);
     diag_seq++;
-    printf("MKDS-PS2 %s\n", diag);
+    /* Fase 19 (hardware real): sem printf aqui. printf EE->IOP e'
+     * RPC sincrono e pode bloquear a thread (principal ou de
+     * audio) justamente quando o IOP esta ocupado carregando
+     * modulo -- a tela ja mostra o diag, que e' a fonte. */
+}
+
+/* Igual ao set_diag, SEM printf (fase 19 ja tirou o printf do
+ * set_diag; esta variante deixa explicito que o watchdog nunca
+ * faz RPC ao IOP). */
+static void set_diag_q(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(diag, sizeof(diag), fmt, ap);
+    va_end(ap);
+    diag_seq++;
 }
 
 const char *audio_diag_text(void) { return diag; }
@@ -238,7 +292,7 @@ static void audio_fail(int rota, int gen)
         ExitDeleteThread(); return;
     }
     if (attempt < AUDIO_ROTAS && !claimed_init) {
-        /* Erro rapido: poll dispara a proxima rota nomeada. */
+        /* Error fast: poll dispara a next route nomeada. */
         force_next = 1;
     } else {
         audio_state = AUDIO_FALHOU;
@@ -264,15 +318,27 @@ static int still_current(int rota, int gen)
  * abandonava a rota 1 inteira em 3 s e o audsrv.irx da ISO
  * nunca era tentado (mudo + espera). Fallback completo mantido. */
 extern const char *assets_boot_family(void);
+extern int assets_elf_dir(char *out, int cap); /* correcao2 */
 static const char *audsrv_file_paths[] = {
-    "host:audsrv.irx",              /* ao lado do ELF (PCSX2) */
-    "host:assets/audsrv.irx",       /* gerar_assets copia p/ ca */
-    "cdrom0:\\AUDSRV.IRX;1",        /* raiz da ISO (fase 14) */
+    "host:audsrv.irx",              /* to the side do ELF (PCSX2) */
+    "host:assets/audsrv.irx",       /* generate_assets copy p/ ca */
+    "cdrom0:\\AUDSRV.IRX;1",        /* root of the ISO (phase 14) */
     "cdrom0:\\ASSETS\\AUDSRV.IRX;1",
     "mass:/MKDSPS2/assets/audsrv.irx",
     "mass0:/MKDSPS2/assets/audsrv.irx",
+    /* Correcao 2026-12-22: layout OPL Apps tem a pasta MKDSPS2/
+     * (com assets/ dentro) na raiz do USB/HD; o audsrv.irx tambem
+     * pode estar ao lado da pasta assets, em MKDSPS2/audsrv.irx --
+     * sem estes caminhos a rota 1 nunca achava essa copia. */
+    "mass:/MKDSPS2/audsrv.irx",
+    "mass0:/MKDSPS2/audsrv.irx",
     "mass:/APPS/MKDSPS2/audsrv.irx",
     "mass0:/APPS/MKDSPS2/audsrv.irx",
+    /* Correcao2: assets dentro do app OPL (layout pronto p/
+     * copiar) -- faltava este caminho; sem ele, se o audsrv.irx
+     * ao lado do ELF se perdesse, a rota 1 falhava. */
+    "mass:/APPS/MKDSPS2/assets/audsrv.irx",
+    "mass0:/APPS/MKDSPS2/assets/audsrv.irx",
     "mc0:/MKDSPS2/assets/audsrv.irx",
 };
 
@@ -289,7 +355,7 @@ static int upload_samples_locked(const u8 *buf, unsigned int size, int append)
     int n = rd16(buf + 6);
     u32 ofs_table = rd32(buf + 8);
     if (ofs_table + (u32)n * 32 > size) {
-        set_diag("audio: tabela MK2A invalida - sem som");
+        set_diag("audio: invalid MK2A table - no sound");
         return -1;
     }
     if (!append) sample_count = 0;
@@ -300,29 +366,28 @@ static int upload_samples_locked(const u8 *buf, unsigned int size, int append)
         char name[17];
         memcpy(name, e, 16); name[16] = 0;
         if (off + sz > size || sz < 32 || sz > sizeof(up_buf)) {
-            printf("MKDS-PS2 audio: %s fora dos limites, pulando\n", name);
             falhas++;
             continue;
         }
-        set_diag("audio: subindo %s (%u/%d, %u B)...",
+        set_diag("audio: uploading %s (%u/%d, %u B)...",
                  name, i + 1, n, sz);
         if (sample_count >= MAX_SAMPLES) { falhas++; continue; }
-        Sample tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        memcpy(tmp.name, name, sizeof(tmp.name));
+        /* O audsrv usa o ENDERECO do audsrv_adpcm_t como id da
+         * amostra no IOP: carregar e tocar tem que passar o mesmo
+         * endereco, fixo e unico por amostra (nunca copia local). */
+        Sample *slot = &samples[sample_count];
+        memset(slot, 0, sizeof(*slot));
+        memcpy(slot->name, name, sizeof(slot->name));
         memcpy(up_buf, buf + off, sz);
         FlushCache(0);
-        int lret = audsrv_load_adpcm(&tmp.adpcm, up_buf, (int)sz);
-        tmp.loaded = (lret == 0);
-        printf("MKDS-PS2 audio: %s %u B load ret=%d pitch=%d loop=%d\n",
-               tmp.name, sz, lret, tmp.adpcm.pitch, tmp.adpcm.loop);
-        if (tmp.loaded) {
-            samples[sample_count] = tmp;   /* publica so completa */
-            sample_count++;
+        int lret = audsrv_load_adpcm(&slot->adpcm, up_buf, (int)sz);
+        slot->loaded = (lret == 0);
+        if (slot->loaded) {
+            sample_count++;   /* publica only complete */
         }
         else {
             falhas++;
-            set_diag("audio: load %s falhou (ret=%d)", name, lret);
+            set_diag("audio: load %s failed (ret=%d)", name, lret);
         }
     }
     if (append) {
@@ -330,24 +395,28 @@ static int upload_samples_locked(const u8 *buf, unsigned int size, int append)
          * encheu (falhas) -- musica/SFX da pista ja estao dentro
          * (music_l/r sao as primeiras amostras do MK2A). */
         if (falhas > 0) {
-            set_diag("audio: vozes %d falhas SPU2 (rota %d, %d amostras)",
+            set_diag("audio: voices %d SPU2 failures (route %d, %d samples)",
                      falhas, route_used, sample_count);
             if (!diag_shown) diag_show = 480;
         }
         return sample_count;
     }
     last_falhas = falhas;
+    if (audio_dead) { /* command travou: not ressuscita sound */
+        ready = 0; audio_state = AUDIO_FALHOU;
+        return sample_count;
+    }
     ready = sample_count > 0;
     audio_state = ready ? AUDIO_PRONTO : AUDIO_FALHOU;
     music_bad = ready && !find_sample("music_l");
     if (music_bad)
-        set_diag("audio: SEM musica (rota %d, %d amostras, %d falhas)",
+        set_diag("audio: NO music (route %d, %d samples, %d failures)",
                  route_used, sample_count, falhas);
     else if (ready)
-        set_diag("audio: ok rota %d (%d amostras, %d falhas, sbv %d)",
+        set_diag("audio: ok route %d (%d samples, %d failures, sbv %d)",
                  route_used, sample_count, falhas, sbv_lmb);
     else
-        set_diag("audio: nenhuma amostra subiu (rota %d, %d falhas)",
+        set_diag("audio: no sample uploaded (route %d, %d failures)",
                  route_used, falhas);
     return sample_count;
 }
@@ -374,29 +443,28 @@ static void audio_thread(void *arg)
 
     /* --- LIBSD --- */
     if (!libsd_done && rota == 3) {
-        set_diag("audio: rota 3/3 carregando libsd embutido (%u B, sbv_lmb=%d)...",
+        set_diag("audio: route 3/3 loading embedded libsd (%u B, sbv_lmb=%d)...",
                  (unsigned int)libsd_irx_len, sbv_lmb);
         FlushCache(0);
         ret = SifExecModuleBuffer((void *)libsd_irx,
                                   (u32)libsd_irx_len, 0, NULL, &mod_res);
-        printf("MKDS-PS2 audio: libsd embutido id=%d mod_res=%d\n",
-               ret, mod_res);
+        sum_rota = rota; sum_libsd_ret = ret; summary_update();
         if (!still_current(rota, gen)) { ExitDeleteThread(); return; }
         if (ret < 0) {
-            set_diag("audio: libsd embutido falhou (ret=%d) - sem som (%s)",
+            set_diag("audio: embedded libsd failed (ret=%d) - no sound (%s)",
                      ret, attempt_log);
             audio_fail(rota, gen);
             return;
         }
         libsd_done = 1;
     } else if (!libsd_done) {
-        set_diag("audio: rota %d/3 carregando rom0:LIBSD (sbv_lmb=%d)...",
+        set_diag("audio: route %d/3 loading rom0:LIBSD (sbv_lmb=%d)...",
                  rota, sbv_lmb);
         ret = SifLoadModule("rom0:LIBSD", 0, NULL);
-        printf("MKDS-PS2 audio: rom0:LIBSD ret=%d\n", ret);
+        sum_rota = rota; sum_libsd_ret = ret; summary_update();
         if (!still_current(rota, gen)) { ExitDeleteThread(); return; }
         if (ret < 0) {
-            set_diag("audio: rota %d/3 rom0:LIBSD falhou (ret=%d), proxima rota...",
+            set_diag("audio: route %d/3 rom0:LIBSD failed (ret=%d), next route...",
                      rota, ret);
             audio_fail(rota, gen);
             return;
@@ -412,7 +480,46 @@ static void audio_thread(void *arg)
          * resto depois. Ordem dentro de cada grupo inalterada. */
         const char *fam = assets_boot_family();
         int fam_len = (int)strlen(fam);
-        for (int pass = 0; pass < 2 && ret < 0; pass++)
+        /* Fase 19 (PS2 real travando na rota 1/3): com familia do
+         * boot conhecida, SO caminhos dela. Sondar host:/mc0:/
+         * cdrom0: num boot mass: (ou vice-versa) e' chamada ao
+         * IOP p/ aparelho inexistente -- no hardware real isso
+         * pode nao voltar, e o watchdog so abandona a thread.
+         * Familia desconhecida: lista completa (fallback). */
+        int passes = fam_len > 0 ? 1 : 2;
+        /* Correcao2: <pasta do ELF>/audsrv.irx generico primeiro
+         * (uLaunchELF lancando de pasta qualquer, ex.
+         * mass:/jogos/mkds/ -- a lista fixa nao achava o arquivo
+         * ao lado do ELF). Mesma familia do argv0 por construcao;
+         * duplicata da lista fixa e' pulada. */
+        {
+            char elf_dir[128], elf_path[160];
+            if (assets_elf_dir(elf_dir, sizeof(elf_dir))) {
+                snprintf(elf_path, sizeof(elf_path),
+                         "%saudsrv.irx", elf_dir);
+                int dup = 0;
+                for (unsigned i = 0;
+                     i < sizeof(audsrv_file_paths) /
+                             sizeof(audsrv_file_paths[0]); i++)
+                    if (strcmp(elf_path, audsrv_file_paths[i]) == 0)
+                        dup = 1;
+                if (!dup) {
+                    set_diag("audio: route 1/3 loading %s...",
+                             elf_path);
+                    ret = SifLoadModule(elf_path, 0, NULL);
+                    sum_rota = rota; sum_audsrv_ret = ret;
+                    if (ret >= 0)
+                        snprintf(sum_audsrv_path,
+                                 sizeof(sum_audsrv_path), "%.95s",
+                                 elf_path);
+                    summary_update();
+                    if (!still_current(rota, gen)) {
+                        ExitDeleteThread(); return;
+                    }
+                }
+            }
+        }
+        for (int pass = 0; pass < passes && ret < 0; pass++)
         for (unsigned i = 0;
              i < sizeof(audsrv_file_paths) / sizeof(audsrv_file_paths[0]);
              i++) {
@@ -422,16 +529,19 @@ static void audio_thread(void *arg)
                  (audsrv_file_paths[i][fam_len] >= '0' &&
                   audsrv_file_paths[i][fam_len] <= '9'));
             if ((pass == 0) != (same != 0)) continue;
-            set_diag("audio: rota 1/3 carregando %s...",
+            set_diag("audio: route 1/3 loading %s...",
                      audsrv_file_paths[i]);
             ret = SifLoadModule(audsrv_file_paths[i], 0, NULL);
-            printf("MKDS-PS2 audio: %s ret=%d\n",
-                   audsrv_file_paths[i], ret);
+            sum_rota = rota; sum_audsrv_ret = ret;
+            if (ret >= 0)
+                snprintf(sum_audsrv_path, sizeof(sum_audsrv_path),
+                         "%s", audsrv_file_paths[i]);
+            summary_update();
             if (!still_current(rota, gen)) { ExitDeleteThread(); return; }
             if (ret >= 0) break;
         }
         if (ret < 0) {
-            set_diag("audio: rota 1/3 audsrv.irx arquivo nao carregou (ret=%d), proxima rota...",
+            set_diag("audio: route 1/3 audsrv.irx file did not load (ret=%d), next route...",
                      ret);
             audio_fail(rota, gen);
             return;
@@ -441,17 +551,19 @@ static void audio_thread(void *arg)
         /* IRX embutido na RAM da EE: SifExecModuleBuffer transfere
          * EE->IOP. Sem sbv_patch_enable_lmb() no boot isto TRAVA
          * (causa raiz 3.5/3.6); com o patch, e' a rota normal. */
-        set_diag("audio: rota %d/3 carregando audsrv embutido (%u B, sbv_lmb=%d)...",
+        set_diag("audio: route %d/3 loading embedded audsrv (%u B, sbv_lmb=%d)...",
                  rota, (unsigned int)audsrv_irx_len, sbv_lmb);
         FlushCache(0);
         mod_res = -999;
         ret = SifExecModuleBuffer((void *)audsrv_irx,
                                   (u32)audsrv_irx_len, 0, NULL, &mod_res);
-        printf("MKDS-PS2 audio: audsrv embutido id=%d mod_res=%d\n",
-               ret, mod_res);
+        sum_rota = rota; sum_audsrv_ret = ret;
+        snprintf(sum_audsrv_path, sizeof(sum_audsrv_path),
+                 "embedded");
+        summary_update();
         if (!still_current(rota, gen)) { ExitDeleteThread(); return; }
         if (ret < 0) {
-            set_diag("audio: rota %d/3 audsrv embutido falhou (ret=%d mod_res=%d), proxima rota...",
+            set_diag("audio: route %d/3 embedded audsrv failed (ret=%d mod_res=%d), next route...",
                      rota, ret, mod_res);
             audio_fail(rota, gen);
             return;
@@ -465,20 +577,31 @@ static void audio_thread(void *arg)
     if (claimed_init) { upload_busy = 0; ExitDeleteThread(); return; }
     claimed_init = 1;
     route_used = rota;
-    set_diag("audio: rota %d/3 audsrv_init (id=%d mod_res=%d)...",
+    set_diag("audio: route %d/3 audsrv_init (id=%d mod_res=%d)...",
              rota, ret, mod_res);
     ret = audsrv_init();
+    sum_rota = rota; sum_init_ret = ret; summary_update();
     if (ret != 0) {
-        set_diag("audio: audsrv_init falhou (ret=%d %s) - sem som",
+        set_diag("audio: audsrv_init failed (ret=%d %s) - no sound",
                  ret, audsrv_get_error_string());
         upload_busy = 0;
         audio_fail(rota, gen);
         return;
     }
+    /* Correcao2: REVERTIDO o set_format+set_volume que a fps30
+     * inseriu aqui entre audsrv_init e adpcm_init. Era a unica
+     * mudanca no init desde a build som-personagem PROVADA com
+     * som no PS2 original (suspeito n.1 do "no sound" no PCSX2:
+     * RPC a mais no caminho provado, watchdog abandona a rota
+     * e o jogo fica mudo a sessao toda). Volta o comportamento
+     * byte-a-byte da provada: init -> adpcm_init direto. O
+     * volume geral ja e' posto em upload_samples_locked
+     * (audsrv_set_volume(100), como na provada). */
     set_diag("audio: audsrv_adpcm_init...");
     ret = audsrv_adpcm_init();
+    sum_adpcm_ret = ret; summary_update();
     if (ret != 0) {
-        set_diag("audio: adpcm_init falhou (ret=%d) - sem som", ret);
+        set_diag("audio: adpcm_init failed (ret=%d) - no sound", ret);
         upload_busy = 0;
         audio_fail(rota, gen);
         return;
@@ -500,10 +623,11 @@ static void audio_reload_thread(void *arg)
 {
     int gen = (int)(long)arg;
     music_playing = 0; engine_playing = 0; engine_last_vol = -1;
+    engine_last_pitch = -1;
     music_bad = 0; diag_show = 0; diag_shown = 0;
-    memset(loop_channel_playing, 0, sizeof(loop_channel_playing));
-    for (int i = 0; i < 8; i++) loop_last_vol[i] = -1;
-    set_diag("audio: trocando musica da pista...");
+    for (int i = 0; i < 9; i++) loop_channel_playing[i] = 0;
+    for (int i = 0; i < 9; i++) loop_last_vol[i] = -1;
+    set_diag("audio: switching track music...");
     /* Fase 18 (B1): serializa reset+upload e confere a geracao
      * ANTES do adpcm_init. Reload perdedor sai sem tocar na SPU2. */
     while (upload_busy) DelayThread(1000);
@@ -511,7 +635,7 @@ static void audio_reload_thread(void *arg)
     if (gen != generation) { upload_busy = 0; ExitDeleteThread(); return; }
     int ret = audsrv_adpcm_init();
     if (ret != 0) {
-        set_diag("audio: adpcm_init na troca falhou (ret=%d) - sem som", ret);
+        set_diag("audio: adpcm_init on switch failed (ret=%d) - no sound", ret);
         ready = 0; audio_state = AUDIO_FALHOU;
         upload_busy = 0;
         ExitDeleteThread(); return;
@@ -527,25 +651,34 @@ int audio_reload_async(const void *mk2av, unsigned int size)
     const u8 *buf = (const u8 *)mk2av;
     if (!buf || size < 32 || memcmp(buf, "MK2A", 4) != 0)
         return audio_state;
-    if (!claimed_init) /* audsrv ainda nao subiu: init normal */
+    if (audio_dead) { audio_state = AUDIO_FALHOU; return audio_state; }
+    if (!claimed_init) /* audsrv still not uploaded: init normal */
         return audio_init_async(mk2av, size);
+    if (audio_cmd_worker_start() < 0) {
+        set_diag_q("audio: command thread did not start - no sound");
+        audio_state = AUDIO_FALHOU;
+        return audio_state;
+    }
+    music_starting = 0;
+    wd_hold = 1; /* phase 20: watchdog not age no middle do reset */
     g_reload_buf = buf; g_reload_size = size;
     generation++;
     extra_count = 0; extra_done = 0;
     ready = 0; audio_state = AUDIO_CARREGANDO;
-    load_frames = 0; attempt_frames = 0; seen_seq = diag_seq;
+    load_ms = 0; attempt_ms = 0; total_ms = 0; seen_seq = diag_seq;
     ee_thread_t th;
     memset(&th, 0, sizeof(th));
     th.func = (void *)audio_reload_thread;
-    th.stack = audio_thread_stack[3];
+    th.stack = audio_thread_stack[spawn_counter++ % 8];
     th.stack_size = (int)sizeof(audio_thread_stack[0]);
     th.gp_reg = &_gp;
     th.initial_priority = 80;
     int tid = CreateThread(&th);
     if (tid < 0 || StartThread(tid, (void *)(long)generation) < 0) {
-        set_diag("audio: thread de troca nao subiu - sem som");
+        set_diag("audio: switch thread did not start - no sound");
         audio_state = AUDIO_FALHOU;
     }
+    wd_hold = 0;
     return audio_state;
 }
 
@@ -554,11 +687,14 @@ static int spawn_attempt(int rota)
     ee_thread_t th;
     memset(&th, 0, sizeof(th));
     th.func = (void *)audio_thread;
-    th.stack = audio_thread_stack[rota - 1];
+    /* Fase 19: stack rotativa -- thread abandonada pelo watchdog
+     * pode seguir viva presa no IOP; reusar a stack dela num
+     * retry corrompe as duas (trava no PS2 real). */
+    th.stack = audio_thread_stack[spawn_counter++ % 8];
     th.stack_size = (int)sizeof(audio_thread_stack[0]);
     th.gp_reg = &_gp;
-    th.initial_priority = 80; /* abaixo do jogo (64): ver 3.3 */
-    attempt_frames = 0;
+    th.initial_priority = 80; /* below do game (64): see 3.3 */
+    attempt_ms = 0;
     int tid = CreateThread(&th);
     if (tid < 0 ||
         StartThread(tid, (void *)(long)(rota | (generation << 4))) < 0)
@@ -570,133 +706,427 @@ int audio_init_async(const void *mk2av, unsigned int size)
 {
     const u8 *buf = (const u8 *)mk2av;
     if (!buf || size < 32 || memcmp(buf, "MK2A", 4) != 0) {
-        set_diag("audio: sem audio.mk2a (gere os assets) - sem som");
+        set_diag("audio: no audio.mk2a (generate assets) - no sound");
         audio_state = AUDIO_SEM_ARQUIVO;
         return audio_state;
     }
+    if (audio_dead) { audio_state = AUDIO_FALHOU; return audio_state; }
+    audio_wd_start(); /* phase 20: thread watchdog time real */
+    if (audio_cmd_worker_start() < 0) {
+        set_diag_q("audio: command thread did not start - no sound");
+        audio_state = AUDIO_FALHOU;
+        return audio_state;
+    }
+    music_starting = 0;
+    wd_hold = 1;
     g_mk2a = buf;
     g_mk2a_size = size;
     generation++;
     extra_count = 0; extra_done = 0;
+    ready = 0; /* phase 20: without ready old (diag ok route 0) */
     music_playing = 0; engine_playing = 0; engine_last_vol = -1;
+    engine_last_pitch = -1;
     music_bad = 0; diag_show = 0; diag_shown = 0; last_falhas = 0;
-    memset(loop_channel_playing, 0, sizeof(loop_channel_playing));
-    for (int i = 0; i < 8; i++) loop_last_vol[i] = -1;
-    load_frames = 0; attempt_frames = 0;
+    for (int i = 0; i < 9; i++) loop_channel_playing[i] = 0;
+    for (int i = 0; i < 9; i++) loop_last_vol[i] = -1;
+    load_ms = 0; attempt_ms = 0; total_ms = 0;
     seen_seq = diag_seq;
     attempt = 1;
     claimed_init = 0;
     route_used = 0;
     libsd_done = 0;
     attempt_log[0] = 0;
+    summary_reset(); /* correcao2: retornos desta attempt */
     force_next = 0;
     audio_state = AUDIO_CARREGANDO;
-    set_diag("audio: iniciando rota 1/3 (sbv_lmb=%d prefix=%d)...",
+    set_diag("audio: phase21 starting route 1/3 (sbv_lmb=%d prefix=%d)...",
              sbv_lmb, sbv_prefix);
     if (spawn_attempt(1) < 0) {
-        set_diag("audio: thread nao subiu - sem som");
+        set_diag("audio: thread did not start - no sound");
         audio_state = AUDIO_FALHOU;
     }
+    wd_hold = 0;
     return audio_state;
 }
 
 int audio_status(void) { return audio_state; }
 
-void audio_poll_frame(void)
+/* Watchdog em TEMPO REAL (fase 20, diff Claude): thread propria
+ * (DelayThread, prioridade 8) -- nao depende do loop principal,
+ * que pode ficar preso em fread/RPC do IOP (antes era por frame:
+ * loop parado = watchdog parado = trava eterna na rota 1/3).
+ * Teto por rota 4 s, global 12 s; depois o jogo segue SEM SOM
+ * com o diag nomeando as rotas. Limite honesto: abandona a
+ * thread presa, nao mata syscall IOP ja em curso -- as rotas
+ * seguintes podem travar no mesmo loadfile e o teto global
+ * encerra mudo. Etapa: modulo 2 s (fase 19), upload 10 s,
+ * init/resto 6 s. */
+#define WD_TICK_MS     50
+#define ROUTE_CAP_MS   4000
+#define TOTAL_CAP_MS   12000
+static void audio_wd_step(int ms)
 {
-    if (diag_show > 0) diag_show--;
+    /* Fase 21: comando audsrv preso no IOP >3 s = audio morto
+     * na sessao, diag nomeando, jogo mudo e navegavel. Vale em
+     * qualquer estado (play durante reload inclusive). */
+    if (cmd_active) {
+        cmd_age_ms += ms;
+        if (cmd_age_ms > 3000 && !audio_dead) {
+            audio_dead = 1;
+            ready = 0; music_playing = 0; music_starting = 0;
+            music_bad = 1; force_next = 0;
+            set_diag_q("audio: %s stuck route %d - no sound, game goes on",
+                       cmd_name(cmd_active), route_used);
+            audio_state = AUDIO_FALHOU;
+        }
+    }
     if (audio_state != AUDIO_CARREGANDO) return;
-    attempt_frames++;
-    /* Watchdog por etapa + rotas limitadas (3.7): 6 s sem o diag
-     * mudar = etapa travada. Abandona a thread travada (pode estar
-     * presa num syscall do IOP p/ sempre; o token attempt faz ela
-     * sair sem duplicar se voltar) e dispara a proxima rota
-     * nomeada. Maximo 3 rotas, depois mudo nomeando as tentativas
-     * -- nada de loop de tentativas. */
-    /* Teto TOTAL da rota (fase 14): a rota 1 tenta 9 caminhos e
-     * cada diag novo zerava o watchdog de etapa (ate 27 s muda).
-     * Rota 1: 10 s no total; rotas 2/3: 7 s. So vale antes do
-     * claimed_init (depois e' init/upload, watchdog de etapa). */
-    int route_cap = (attempt == 1) ? 600 : 420;
-    int route_timeout = !claimed_init && attempt_frames > route_cap;
-    if (diag_seq != seen_seq && !force_next && !route_timeout) {
-        seen_seq = diag_seq;
-        load_frames = 0;
+    attempt_ms += ms; total_ms += ms;
+    if (!claimed_init && total_ms > TOTAL_CAP_MS) {
+        set_diag_q("audio: no sound (cap %d s, %sIOP/RPC stuck, sbv_lmb=%d)",
+                   TOTAL_CAP_MS / 1000, attempt_log, sbv_lmb);
+        force_next = 0;
+        audio_state = AUDIO_FALHOU;
         return;
     }
-    /* Watchdog por etapa: modulo 3 s, upload de amostra 10 s
-     * (musica ~530 KB), init/resto 6 s. */
-    int limit = strstr(diag, "carregando") ? 180
-              : strstr(diag, "subindo") ? 600 : 360;
-    if (force_next || route_timeout || ++load_frames > limit) {
-        int timeout = !force_next; /* inclui teto da rota */
+    int route_timeout = !claimed_init && attempt_ms > ROUTE_CAP_MS;
+    if (diag_seq != seen_seq && !force_next && !route_timeout) {
+        seen_seq = diag_seq;
+        load_ms = 0;
+        return;
+    }
+    int limit = strstr(diag, "loading") ? 2000
+              : strstr(diag, "uploading") ? 10000 : 6000;
+    load_ms += ms;
+    if (force_next || route_timeout || load_ms > limit) {
+        int timeout = !force_next;
         force_next = 0;
+        if (timeout) {
+            /* Fase 21 (ChatGPT v20): watchdog abandona a thread
+             * mas NAO cancela o RPC IOP preso; iniciar outra
+             * rota concorre no mesmo loadfile e pode prender o
+             * titulo. Timeout = AUDIO_FALHOU mudo na sessao,
+             * diag nomeando, jogo navegavel. Geracao nova +
+             * audio_dead impedem a thread abandonada de
+             * ressuscitar o som se um dia voltar. Erro RAPIDO
+             * (thread retornou) ainda cai p/ proxima rota. */
+            char etapa_t[128];
+            snprintf(etapa_t, sizeof(etapa_t), "%s", diag);
+            audio_dead = 1;
+            generation++;
+            ready = 0; music_playing = 0; music_starting = 0;
+            music_bad = 1;
+            set_diag_q("audio: route %d timeout at: %s - no sound, game goes on",
+                       attempt, etapa_t + 7);
+            audio_state = AUDIO_FALHOU;
+            return;
+        }
         char etapa[128];
         snprintf(etapa, sizeof(etapa), "%s", diag);
         if (attempt < AUDIO_ROTAS && !claimed_init) {
             int prev = attempt;
             attempt++;
-            load_frames = 0;
+            load_ms = 0;
             snprintf(attempt_log + strlen(attempt_log),
                      sizeof(attempt_log) - strlen(attempt_log),
-                     "%srota%d %s; ", attempt_log[0] ? "" : "",
-                     prev, timeout ? "timeout" : "erro");
-            set_diag("audio: rota %d/3 %s, tentando rota %d/3...",
-                     prev, timeout ? "timeout" : "falhou", attempt);
+                     "route%d %s; ", prev, timeout ? "timeout" : "error");
+            set_diag_q("audio: route %d/3 %s, trying route %d/3...",
+                       prev, timeout ? "timeout" : "failed", attempt);
             seen_seq = diag_seq;
             if (spawn_attempt(attempt) < 0) {
-                set_diag("audio: sem som (%srota %d nao subiu, sbv_lmb=%d)",
-                         attempt_log, attempt, sbv_lmb);
+                set_diag_q("audio: no sound (%sroute %d did not start, sbv_lmb=%d)",
+                           attempt_log, attempt, sbv_lmb);
                 audio_state = AUDIO_FALHOU;
             }
         } else {
-            set_diag("audio: timeout em: %s - sem som (%ssbv_lmb=%d)",
-                     etapa + 7, attempt_log, sbv_lmb);
+            set_diag_q("audio: timeout at: %s - no sound (%ssbv_lmb=%d)",
+                       etapa + 7, attempt_log, sbv_lmb);
             audio_state = AUDIO_FALHOU;
         }
     }
 }
 
+static u8 wd_stack[16 * 1024] __attribute__((aligned(16)));
+static void audio_wd_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        DelayThread(WD_TICK_MS * 1000);
+        if (!wd_hold) audio_wd_step(WD_TICK_MS);
+    }
+}
+
+static void audio_wd_start(void)
+{
+    if (wd_started) return;
+    ee_thread_t th;
+    memset(&th, 0, sizeof(th));
+    th.func = (void *)audio_wd_thread;
+    th.stack = wd_stack;
+    th.stack_size = (int)sizeof(wd_stack);
+    th.gp_reg = &_gp;
+    th.initial_priority = 8; /* above do game (64): dorme almost always */
+    int tid = CreateThread(&th);
+    if (tid >= 0 && StartThread(tid, NULL) >= 0) wd_started = 1;
+}
+
+void audio_poll_frame(void)
+{
+    if (diag_show > 0) diag_show--;
+    /* Sem a thread do watchdog (CreateThread falhou): tick por
+     * frame (~16 ms), como antes da fase 20. */
+    if (!wd_started) audio_wd_step(17);
+}
+
 int audio_ready(void) { return ready; }
 int audio_music_bad(void) { return music_bad; }
 
+/* FASE 21 (Rhuan: trava na tela titulo ao carregar som, PCSX2,
+ * assets da ROM americana; base oficial europeia): NENHUM RPC
+ * audsrv roda no loop principal. Play/stop/volume/SFX/voz/
+ * motor/loops/jingle viram comandos numa fila limitada,
+ * executados por UMA thread trabalhadora (prio 80). O loop so
+ * enfileira (memcpy) e segue desenhando/lendo pad: se o IOP
+ * prender num RPC, quem prende e' a trabalhadora -- o watchdog
+ * de tempo real nomeia o comando, marca AUDIO_FALHOU e o jogo
+ * segue mudo e navegavel (titulo/input nunca congelam).
+ * Comandos de estado continuo (motor/loops/volume) coalescem
+ * na fila; fila cheia descarta SFX novo, nunca bloqueia. */
+enum {
+    CMD_NOP = 0, CMD_MUSIC_START, CMD_MUSIC_STOP,
+    CMD_SFX, CMD_ENGINE, CMD_LOOP, CMD_FINAL_LAP
+};
+typedef struct {
+    int type, gen, a, b, c, d;
+    char name[17];
+    audsrv_adpcm_t *adpcm; /* id no IOP: pointer, not copy */
+} AudioCmd;
+#define CMD_QUEUE 64
+static AudioCmd cmd_queue[CMD_QUEUE];
+static volatile int cmd_head = 0, cmd_tail = 0; /* main produz, worker consome */
+static volatile int cmd_worker_started = 0;
+static audsrv_adpcm_t *pend_al, *pend_ar;
+static int pend_gen = 0;
+static u8 cmd_stack[64 * 1024] __attribute__((aligned(16)));
+
+static const char *cmd_name(int type)
+{
+    switch (type) {
+    case CMD_MUSIC_START: return "play music";
+    case CMD_MUSIC_STOP:  return "stop music";
+    case CMD_SFX:         return "play sfx";
+    case CMD_ENGINE:      return "engine";
+    case CMD_LOOP:        return "loop sfx";
+    case CMD_FINAL_LAP:   return "final lap jingle";
+    default:              return "command";
+    }
+}
+
+/* Enfileira without bloquear. Coalesce state continuo igual. */
+static int cmd_push(const AudioCmd *cmd)
+{
+    if (cmd->type == CMD_ENGINE || cmd->type == CMD_LOOP) {
+        for (int i = cmd_tail; i != cmd_head; i = (i + 1) % CMD_QUEUE) {
+            if (cmd_queue[i].type == cmd->type &&
+                cmd_queue[i].a == cmd->a) {
+                cmd_queue[i] = *cmd;
+                return 1;
+            }
+        }
+    }
+    int next = (cmd_head + 1) % CMD_QUEUE;
+    if (next == cmd_tail) return 0; /* full: descarta, never wait */
+    cmd_queue[cmd_head] = *cmd;
+    cmd_head = next;
+    return 1;
+}
+
+static void cmd_exec_music_start(const AudioCmd *cmd)
+{
+    int cl = audsrv_ch_play_adpcm(CH_MUSIC_L, pend_al);
+    int cr = audsrv_ch_play_adpcm(CH_MUSIC_R, pend_ar);
+    if (cmd->gen == generation && cmd->gen == pend_gen &&
+        audio_state == AUDIO_PRONTO) {
+        if (cl < 0 || cr < 0) {
+            music_bad = 1;
+            set_diag_q("audio: play music failed route %d (L=%d R=%d) - no sound",
+                       route_used, cl, cr);
+        } else {
+            audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L,
+                                            music_volume_pct, -100);
+            audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R,
+                                            music_volume_pct, 100);
+            music_playing = 1;
+            music_bad = 0;
+            set_diag_q("audio: ok route %d playing vol %d (%d samples, %d failures)",
+                       route_used, music_volume_pct, sample_count,
+                       last_falhas);
+            if (!diag_shown) { diag_show = 480; diag_shown = 1; }
+        }
+    }
+    music_starting = 0;
+}
+
+static void cmd_exec(AudioCmd *cmd)
+{
+    /* Geracao velha (reload/init new), audio failed or still
+     * loading: descarta without RPC. */
+    if (cmd->gen != generation || !ready ||
+        audio_state != AUDIO_PRONTO || !claimed_init ||
+        route_used <= 0)
+        return;
+    switch (cmd->type) {
+    case CMD_MUSIC_START:
+        cmd_exec_music_start(cmd);
+        break;
+    case CMD_MUSIC_STOP:
+        audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L, 0, -100);
+        audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R, 0, 100);
+        break;
+    case CMD_SFX: {
+        int ch = audsrv_ch_play_adpcm(-1, cmd->adpcm);
+        if (ch >= 0)
+            audsrv_adpcm_set_volume_and_pan(ch, cmd->a, cmd->b);
+        break;
+    }
+    case CMD_ENGINE: {
+        Sample *sm = find_sample("sfx_engine");
+        if (!sm) break;
+        /* Frente 22: pitch so no start (audsrv nao tem pitch ao
+         * vivo). Bucket de 10%: re-dispara o loop na mesma voz
+         * dedicada so quando o bucket muda; o resto e' volume,
+         * como antes. cmd->c = pitch_pct (100 = original). */
+        int pitch = cmd->c > 0 ? cmd->c : 100;
+        if (cmd->a && (!engine_playing ||
+                       pitch - engine_last_pitch >= 10 ||
+                       engine_last_pitch - pitch >= 10)) {
+            /* o pitch vem do cabecalho no IOP; mudar a copia na EE
+             * nao tinha efeito e quebrava o id */
+            int ch = audsrv_ch_play_adpcm(CH_ENGINE, &sm->adpcm);
+            engine_playing = (ch >= 0);
+            if (!engine_playing) break;
+            engine_last_pitch = pitch;
+            engine_last_vol = -1; /* force volume after o play */
+        }
+        int vol = cmd->a ? cmd->b : 0;
+        if (engine_playing && (vol == 0 || engine_last_vol < 0 ||
+                               vol - engine_last_vol >= 4 ||
+                               engine_last_vol - vol >= 4)) {
+            audsrv_adpcm_set_volume_and_pan(CH_ENGINE, vol, 0);
+            engine_last_vol = vol;
+        }
+        break;
+    }
+    case CMD_LOOP: {
+        int channel = cmd->a;
+        if (channel < 4 || channel > 8) break;
+        if (!cmd->b) {
+            if (loop_channel_playing[channel]) {
+                audsrv_adpcm_set_volume_and_pan(channel, 0, 0);
+                loop_channel_playing[channel] = 0;
+                loop_last_vol[channel] = -1;
+            }
+            break;
+        }
+        Sample *sm = find_sample(cmd->name);
+        if (!sm) break;
+        if (!loop_channel_playing[channel] ||
+            strcmp(loop_channel_name[channel], cmd->name) != 0) {
+            if (audsrv_ch_play_adpcm(channel, &sm->adpcm) < 0) break;
+            loop_channel_playing[channel] = 1;
+            loop_last_vol[channel] = -1;
+            snprintf(loop_channel_name[channel],
+                     sizeof(loop_channel_name[channel]), "%s", cmd->name);
+        }
+        int dv = cmd->c - loop_last_vol[channel];
+        int dp = cmd->d - loop_last_pan[channel];
+        if (loop_last_vol[channel] < 0 || dv >= 2 || dv <= -2 ||
+            dp >= 4 || dp <= -4) {
+            audsrv_adpcm_set_volume_and_pan(channel, cmd->c, cmd->d);
+            loop_last_vol[channel] = cmd->c;
+            loop_last_pan[channel] = cmd->d;
+        }
+        break;
+    }
+    case CMD_FINAL_LAP: {
+        int cl = audsrv_ch_play_adpcm(CH_MUSIC_L, cmd->adpcm);
+        int cr = audsrv_ch_play_adpcm(CH_MUSIC_R, cmd->adpcm);
+        if (cl >= 0 && cr >= 0) {
+            audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L,
+                                            music_volume_pct, -100);
+            audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R,
+                                            music_volume_pct, 100);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void audio_cmd_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (cmd_tail == cmd_head) {
+            DelayThread(2000); /* 2 ms: SFX without atraso perceptivel */
+            continue;
+        }
+        AudioCmd cmd = cmd_queue[cmd_tail];
+        cmd_tail = (cmd_tail + 1) % CMD_QUEUE;
+        cmd_age_ms = 0;
+        cmd_active = cmd.type;
+        cmd_exec(&cmd);
+        cmd_active = 0;
+    }
+}
+
+static int audio_cmd_worker_start(void)
+{
+    if (cmd_worker_started) return 0;
+    ee_thread_t th;
+    memset(&th, 0, sizeof(th));
+    th.func = (void *)audio_cmd_thread;
+    th.stack = cmd_stack; /* dedicada: never reusada by retry */
+    th.stack_size = (int)sizeof(cmd_stack);
+    th.gp_reg = &_gp;
+    th.initial_priority = 80;
+    int tid = CreateThread(&th);
+    if (tid < 0 || StartThread(tid, NULL) < 0) return -1;
+    cmd_worker_started = 1;
+    return 0;
+}
+
 void audio_music_start_pitch(int pitch_pct)
 {
-    if (!ready || music_playing) return;
+    if (!ready || music_playing || music_starting) return;
+    if (audio_state != AUDIO_PRONTO || !claimed_init ||
+        route_used <= 0)
+        return; /* re-init in curso: not tocar with ready old */
     if (pitch_pct < 50) pitch_pct = 50;
     if (pitch_pct > 200) pitch_pct = 200;
     Sample *l = find_sample("music_l");
     Sample *r = find_sample("music_r");
-    if (!r) r = l;   /* musica mono (SEQ longa): mesmo sample L/R */
+    if (!r) r = l;   /* music mono (SEQ longa): same sample L/R */
     if (!l || !r) {
         music_bad = 1;
-        set_diag("audio: SEM musica (rota %d, %d amostras, %d falhas)",
+        set_diag("audio: NO music (route %d, %d samples, %d failures)",
                  route_used, sample_count, last_falhas);
         return;
     }
-    /* Copia do descritor: pitch escalado so neste play (volta
-     * final a 117%); a amostra residente nao muda e o proximo
-     * start normal volta a 100%. */
-    audsrv_adpcm_t al = l->adpcm, ar = r->adpcm;
-    al.pitch = al.pitch * pitch_pct / 100;
-    ar.pitch = ar.pitch * pitch_pct / 100;
-    int cl = audsrv_ch_play_adpcm(CH_MUSIC_L, &al);
-    int cr = audsrv_ch_play_adpcm(CH_MUSIC_R, &ar);
-    printf("MKDS-PS2 audio: musica play L=%d R=%d\n", cl, cr);
-    if (cl < 0 || cr < 0) {
+    /* pitch_pct not changes o sound: o audsrv toca with o pitch do
+     * header loaded no IOP. */
+    pend_al = &l->adpcm; pend_ar = &r->adpcm;
+    pend_gen = generation;
+    AudioCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_MUSIC_START; cmd.gen = generation;
+    music_starting = 1;
+    if (!cmd_push(&cmd)) {
+        music_starting = 0;
         music_bad = 1;
-        set_diag("audio: play musica falhou rota %d (L=%d R=%d)",
-                 route_used, cl, cr);
-        return;
+        set_diag_q("audio: command queue full - no sound");
     }
-    audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L, music_volume_pct, -100);
-    audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R, music_volume_pct, 100);
-    music_playing = 1;
-    music_bad = 0;
-    set_diag("audio: ok rota %d tocando vol %d (%d amostras, %d falhas)",
-             route_used, music_volume_pct, sample_count, last_falhas);
-    /* ~8 s na corrida na 1a largada: foto prova rota/etapa. */
-    if (!diag_shown) { diag_show = 480; diag_shown = 1; }
 }
 
 void audio_music_start(void) { audio_music_start_pitch(100); }
@@ -710,14 +1140,12 @@ int audio_final_lap_start(void)
     if (!ready) return 0;
     Sample *s = find_sample("sfx_final_lap");
     if (!s) return 0;
-    int cl = audsrv_ch_play_adpcm(CH_MUSIC_L, &s->adpcm);
-    int cr = audsrv_ch_play_adpcm(CH_MUSIC_R, &s->adpcm);
-    if (cl < 0 || cr < 0) return 0;
-    audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L, music_volume_pct, -100);
-    audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R, music_volume_pct, 100);
-    music_playing = 0;
-    printf("MKDS-PS2 audio: jingle volta final (SEQ62) L=%d R=%d\n",
-           cl, cr);
+    AudioCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_FINAL_LAP; cmd.gen = generation;
+    cmd.adpcm = &s->adpcm;
+    if (!cmd_push(&cmd)) return 0;
+    music_playing = 0; /* otimista: main account o jingle e reinicia */
     return 1;
 }
 
@@ -726,33 +1154,46 @@ void audio_set_music_volume_pct(int pct)
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (pct == music_volume_pct) return;
+    /* Fase 21 (analise ChatGPT v20): volume SEM RPC -- nem
+     * enfileirado. menu_music_update chama isto todo frame;
+     * o valor vale no proximo start (worker aplica
+     * music_volume_pct no play). */
     music_volume_pct = pct;
-    if (ready && music_playing) {
-        audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L, pct, -100);
-        audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R, pct, 100);
-    }
+}
+
+void audio_set_sfx_volume_pct(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    sfx_volume_pct = pct; /* without RPC: vale no next SFX */
 }
 
 int audio_music_playing(void) { return music_playing; }
 
 void audio_music_stop(void)
 {
-    if (!ready) return;
-    /* audsrv nao tem stop por voz no ADPCM: volume 0 silencia;
-     * o loop continua no SPU2 e volta com audio_music_start. */
-    audsrv_adpcm_set_volume_and_pan(CH_MUSIC_L, 0, -100);
-    audsrv_adpcm_set_volume_and_pan(CH_MUSIC_R, 0, 100);
-    music_playing = 0;
+    pend_gen = -1; /* play agendado not ressuscita a music */
+    int was = music_playing;
+    music_playing = 0; /* otimista: start following no same frame vale */
+    if (!ready || !was) return;
+    /* audsrv not has stop by voice no ADPCM: volume 0 silencia. */
+    AudioCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_MUSIC_STOP; cmd.gen = generation;
+    cmd_push(&cmd);
 }
 
 static void play_sample_pan(const char *name, int volume_pct, int pan)
 {
+    volume_pct = volume_pct * sfx_volume_pct / 100;
     if (!ready || volume_pct <= 0) return;
     Sample *s = find_sample(name);
     if (!s) return;
-    int ch = audsrv_ch_play_adpcm(-1, &s->adpcm);
-    if (ch >= 0)
-        audsrv_adpcm_set_volume_and_pan(ch, volume_pct, pan);
+    AudioCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SFX; cmd.gen = generation;
+    cmd.a = volume_pct; cmd.b = pan; cmd.adpcm = &s->adpcm;
+    cmd_push(&cmd); /* full: descarta o SFX, never freeze o frame */
 }
 
 void audio_sfx(const char *name, int volume_pct)
@@ -760,7 +1201,7 @@ void audio_sfx(const char *name, int volume_pct)
     play_sample_pan(name, volume_pct, 0);
 }
 
-/* Fase 7: SFX posicional (falloff/pan do original, ver audio.h). */
+/* Phase 7: SFX posicional (falloff/pan do original, see audio.h). */
 void audio_sfx_at(const char *name, int falloff_index,
                   float fwd_model, float side_left_model,
                   int base_volume_pct)
@@ -771,35 +1212,31 @@ void audio_sfx_at(const char *name, int falloff_index,
         play_sample_pan(name, vol, pan);
 }
 
-void audio_engine(int on, int volume_pct)
+void audio_engine_pitch(int on, int volume_pct, int pitch_pct)
 {
     if (!ready) return;
-    Sample *s = find_sample("sfx_engine");
-    if (!s) return;
-    if (on && !engine_playing) {
-        int ch = audsrv_ch_play_adpcm(CH_ENGINE, &s->adpcm);
-        engine_playing = (ch >= 0);
-        if (!engine_playing) return; /* tenta de novo no proximo frame */
-    }
-    /* Throttle (fase 3.3, travadinhas): set_volume e' RPC com o
-     * IOP; chamar todo frame disputava com o loop de 60 FPS.
-     * So manda quando o volume muda de verdade (>=4) ou liga/
-     * desliga -- o ouvido nao percebe, o frame agradece. */
-    int vol = on ? volume_pct : 0;
-    if (engine_playing && (vol == 0 || engine_last_vol < 0 ||
-                           vol - engine_last_vol >= 4 || engine_last_vol - vol >= 4)) {
-        audsrv_adpcm_set_volume_and_pan(CH_ENGINE, vol, 0);
-        engine_last_vol = vol;
-    }
+    if (!find_sample("sfx_engine")) return;
+    if (pitch_pct < 50) pitch_pct = 50;
+    if (pitch_pct > 200) pitch_pct = 200;
+    AudioCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_ENGINE; cmd.gen = generation;
+    cmd.a = on; cmd.b = volume_pct * sfx_volume_pct / 100;
+    cmd.c = pitch_pct;
+    cmd_push(&cmd); /* coalesce: 1 pending, always o more new */
+}
+void audio_engine(int on, int volume_pct)
+{
+    audio_engine_pitch(on, volume_pct, 100);
 }
 
-/* ---- fase 5: diagnostico limpo + SFX de itens/roleta ---- */
+/* ---- phase 5: diagnostic clean + SFX of itens/roleta ---- */
 int audio_route_used(void) { return route_used; }
 
 const char *audio_diag_for_race(void)
 {
     /* Na corrida: silencio enquanto carrega; erro final e
-     * "pronto mas sem musica" ficam visiveis; o "ok rota N
+     * "ready but no music" ficam visiveis; o "ok rota N
      * tocando" aparece ~8 s na 1a largada (foto do Rhuan prova
      * a rota sem poluir a corrida inteira). */
     if (audio_state == AUDIO_FALHOU || music_bad) return diag;
@@ -836,10 +1273,10 @@ void audio_sfx_item_roulette(int phase)
     } else audio_sfx("sfx_item_get", 90);
 }
 
-/* ---- fase 6 etapa B: vozes, SFX em loop, fila extra ---- */
+/* ---- phase 6 stage B: voices, SFX in loop, queue extra ---- */
 static void drain_extra_queue(int gen)
 {
-    /* Roda na thread de audio, depois do MK2A da pista residente. */
+    /* Wheel in the thread of audio, after do MK2A of the track residente. */
     while (gen == generation && extra_done < extra_count) {
         int i = extra_done;
         upload_samples(extra_buf[i], extra_size[i], 1);
@@ -870,7 +1307,7 @@ int audio_load_extra_async(const void *mk2av, unsigned int size)
         ee_thread_t th;
         memset(&th, 0, sizeof(th));
         th.func = (void *)audio_extra_thread;
-        th.stack = audio_thread_stack[4];
+        th.stack = audio_thread_stack[spawn_counter++ % 8];
         th.stack_size = (int)sizeof(audio_thread_stack[0]);
         th.gp_reg = &_gp;
         th.initial_priority = 80;
@@ -960,35 +1397,15 @@ void audio_voice_at(int menu_char, int offset, float fwd_model,
 static void sfx_loop_pan(int channel, const char *name, int on,
                          int volume_pct, int pan)
 {
-    if (!ready || channel < 4 || channel > 7 || !name) return;
-    if (!on) {
-        if (loop_channel_playing[channel]) {
-            audsrv_adpcm_set_volume_and_pan(channel, 0, 0);
-            loop_channel_playing[channel] = 0;
-            loop_last_vol[channel] = -1;
-        }
-        return;
-    }
-    Sample *sm = find_sample(name);
-    if (!sm) return;
-    if (!loop_channel_playing[channel] ||
-        strcmp(loop_channel_name[channel], name) != 0) {
-        if (audsrv_ch_play_adpcm(channel, &sm->adpcm) < 0) return;
-        loop_channel_playing[channel] = 1;
-        loop_last_vol[channel] = -1;
-        snprintf(loop_channel_name[channel],
-                 sizeof(loop_channel_name[channel]), "%s", name);
-    }
-    /* Throttle de RPC (igual motor): so manda se mudou de verdade;
-     * loop_at e' chamado por frame com o objeto se movendo. */
-    int dv = volume_pct - loop_last_vol[channel];
-    int dp = pan - loop_last_pan[channel];
-    if (loop_last_vol[channel] < 0 || dv >= 2 || dv <= -2 ||
-        dp >= 4 || dp <= -4) {
-        audsrv_adpcm_set_volume_and_pan(channel, volume_pct, pan);
-        loop_last_vol[channel] = volume_pct;
-        loop_last_pan[channel] = pan;
-    }
+    if (!ready || channel < 4 || channel > 8 || !name) return;
+    if (on && !find_sample(name)) return;
+    AudioCmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_LOOP; cmd.gen = generation;
+    cmd.a = channel; cmd.b = on;
+    cmd.c = volume_pct * sfx_volume_pct / 100; cmd.d = pan;
+    snprintf(cmd.name, sizeof(cmd.name), "%s", name);
+    cmd_push(&cmd); /* coalesce by channel */
 }
 
 void audio_sfx_loop(int channel, const char *name, int on,
