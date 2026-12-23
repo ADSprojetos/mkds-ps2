@@ -210,6 +210,36 @@ This packs the ELF and your generated assets into `mkds-ps2.iso`. The image cont
 
 </details>
 
+## USB drive folder structure
+
+In the trees below, `PENDRIVE/` is the root of your USB drive. Use the layout that matches your loader.
+
+**OPL**
+
+```
+PENDRIVE/
+└── APPS/
+    └── MKDSPS2/
+        ├── MKDSPS2.ELF
+        ├── title.cfg
+        ├── audsrv.irx
+        └── assets/
+```
+
+**uLaunchELF**
+
+```
+PENDRIVE/
+└── MKDSPS2/
+    ├── mkds-ps2.elf
+    ├── audsrv.irx
+    └── assets/
+```
+
+- **PCSX2:** the PCSX2 folder is for use on your PC only. Do not copy it to the USB drive.
+- **Updating:** replace the whole `MKDSPS2/` folder. Never mix an old ELF with new assets, or a new ELF with old assets.
+- **Assets:** `assets/` must be generated from your own ROM (see [Generate assets](#2-generate-assets)).
+
 ## Controls
 
 Face buttons follow the DS **positional** layout.
