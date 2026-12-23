@@ -110,7 +110,15 @@ mkds-ps2/
 | Python 3 with `numpy` and `Pillow` | Generating assets |
 | A Mario Kart DS ROM dumped from your own copy (`.nds`, or `.zip` containing it) | Generating assets |
 
-The European release is the development reference.
+**Required ROM: European (EUR) release only.** This project depends exclusively on the European version of *Mario Kart DS*. ROMs from other regions (USA, Japan, etc.) are not supported and may cause asset extraction or runtime failures.
+
+| ROM identification | Required value |
+| --- | --- |
+| Region | Europe (EUR) |
+| Game ID | `AMCP` |
+| SHA-1 | `ce97d9b43f0d3ca0d48b781983e8a16f6393378f` |
+
+Before generating assets, verify that your legally dumped ROM matches **both** the Game ID and SHA-1 above. The European release is the project's required development reference; a ROM from another region is not a substitute.
 
 ### 1. Build
 
