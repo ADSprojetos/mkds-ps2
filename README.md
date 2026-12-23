@@ -273,7 +273,6 @@ Bug reports and pull requests are welcome.
 
 - [ps2dev](https://github.com/ps2dev), PS2SDK and gsKit for the toolchain and libraries.
 - **DS-Kart-Recompiled**, **MKDSrust** and the **mkds-main** decompilation, used as format and behaviour references.
-- Everyone who tested builds on PCSX2 and real hardware and sent back photos and videos.
 
 ## Legal
 
